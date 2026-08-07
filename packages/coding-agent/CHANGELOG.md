@@ -3,6 +3,7 @@
 ## [Unreleased]
 
 - Fixed URLs not opening on click in fullscreen mode on terminals such as Ghostty; clicking a link in the transcript, dock, or overlays now opens it in the browser.
+- Fixed a `maxTokens` configured in `models.json` being silently capped at 32000 before the request reached the provider ([#755](https://github.com/PrimeIntellect-ai/prime-agent/issues/755)).
 
 ## [0.7.2] - 2026-08-11
 
