@@ -3,6 +3,7 @@
 ## [Unreleased]
 
 - Fixed URLs not opening on click in fullscreen mode on terminals such as Ghostty; clicking a link in the transcript, dock, or overlays now opens it in the browser.
+- Fixed `rlm.find_models()` with no query returning an alphabetical slice from the first provider, which read as the complete set of reachable models ([#799](https://github.com/PrimeIntellect-ai/prime-agent/issues/799)).
 
 ## [0.7.2] - 2026-08-11
 
