@@ -7,6 +7,8 @@ export interface RlmPromptOptions {
 	messagesPath: string;
 	allowRecursion?: boolean;
 	depth?: number;
+	/** Configured budget figures; never a live balance, which would be stale mid-turn. */
+	tokenBudget?: { budgetTokens: number; grantTokens: number | null };
 	parentAgent?: string;
 	activeTools?: string[];
 }
@@ -123,12 +125,32 @@ export function buildRlmPrompt(options: RlmPromptOptions): string {
 		);
 	}
 
+	const tokenBudget = options.tokenBudget;
+	if (tokenBudget) {
+		// Configured totals only. A live remaining balance would be stale the moment this session
+		// spawned anything, and refreshing it per grant would invalidate the cached prompt prefix.
+		if (tokenBudget.grantTokens === null) {
+			parts.push(
+				"",
+				`An RLM token budget is active: ${tokenBudget.budgetTokens} tokens are available for the subagents you spawn, and your own work in this thread is not capped.`,
+				"Every `token_budget=` you pass is drawn from that pool and is never returned, so subtract what you have already granted rather than assuming the full budget is still available. A spawn that the pool cannot fund fails and reports the exact number of tokens left.",
+			);
+		} else {
+			parts.push(
+				"",
+				`An RLM token budget is active: you were granted ${tokenBudget.grantTokens} tokens, covering both your own turns and anything you delegate.`,
+				"When it is spent the host stops your run at the next turn boundary, so prefer finishing and reporting partial results over starting new work as you approach it.",
+			);
+		}
+	}
+
 	if (allowRecursion && hasIpython) {
 		parts.push(
 			"",
 			"A callable `rlm` is already in your global namespace. `await rlm('sub-task')` spawns a child and returns immediately after task admission with `rlm_child_id`, `name`, `session_dir`, and `model`; it never waits for or returns the child's answer.",
 			"Choose a stable child name with `await rlm('sub-task', name='api-reviewer')`; names must be unique among siblings. If omitted, the host generates a readable unique name.",
 			"A child inherits your model. If a different model is explicitly requested, use `await rlm.find_models(...)` and an exact returned selector. An unavailable requested model fails spawn; decide whether to retry or omit `model`.",
+			"Size a token budget to each child: `await rlm('sub-task', token_budget=200000)`, or `token_budget=(100000, 300000)` to accept any grant in that range. It bounds that child and every descendant it spawns, and comes out of your own remaining pool. Omitting it hands the child everything you have left.",
 		);
 		if (hasAgentMessage) {
 			parts.push(

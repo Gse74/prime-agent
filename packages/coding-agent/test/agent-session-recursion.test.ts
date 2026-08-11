@@ -26,11 +26,13 @@ import { type HostRequestHandlers, KernelManager } from "../src/core/kernel/inde
 import { convertToLlm } from "../src/core/messages.js";
 import { ModelRegistry } from "../src/core/model-registry.js";
 import {
+	type CreateRlmSubagentRuntimeOptions,
 	createDefaultRlmSubagentSessionName,
 	createRlmDeleteSubagentHostHandler,
 	createRlmRunHostHandler,
 	type SubagentRuntimeHost,
 } from "../src/core/rlm-runtime.js";
+import type { RlmTokenBudgetConfig } from "../src/core/rlm-token-budget.js";
 import { SessionManager } from "../src/core/session-manager.js";
 import { SettingsManager, type SettingsStorage } from "../src/core/settings-manager.js";
 import type { Skill } from "../src/core/skills.js";
@@ -231,6 +233,17 @@ function findLastMessage(
 	return undefined;
 }
 
+/** Capture the grants a parent hands out, aborting each spawn before any child runtime exists. */
+function grantCapturingHost(record: (options: CreateRlmSubagentRuntimeOptions) => void): SubagentRuntimeHost {
+	return {
+		createRlmSubagentRuntime: async (options) => {
+			record(options);
+			throw new Error("stop after capturing the grant");
+		},
+		deleteRlmSubagentRuntime: async () => undefined,
+	};
+}
+
 describe("AgentSession rlm recursion", () => {
 	let tempDir: string;
 	let session: AgentSession | undefined;
@@ -258,6 +271,8 @@ describe("AgentSession rlm recursion", () => {
 			sessionManager?: SessionManager;
 			settingsManager?: SettingsManager;
 			extensionsResult?: LoadExtensionsResult;
+			tokenBudget?: RlmTokenBudgetConfig;
+			tokenAllowance?: number;
 		} = {},
 	): AgentSession {
 		const authStorage = AuthStorage.create(join(tempDir, "auth.json"));
@@ -309,6 +324,8 @@ describe("AgentSession rlm recursion", () => {
 			customTools: options.customTools,
 			rlmDepth: options.depth,
 			rlmMaxDepth: options.maxDepth,
+			rlmTokenBudget: options.tokenBudget,
+			rlmTokenAllowance: options.tokenAllowance,
 			rlmSessionDir: options.rlmSessionDir,
 		});
 		return session;
@@ -1862,6 +1879,692 @@ describe("AgentSession rlm recursion", () => {
 			.getBranch()
 			.filter((entry) => entry.type === "custom" && entry.customType === "rlm_max_depth_state");
 		expect(stateEntries.at(-1)).toMatchObject({ data: { maxDepth: 3 } });
+	});
+
+	it("gets and persists per-chat token-budget changes without transcript messages", async () => {
+		const root = createSession();
+		const originalMessages = [...root.messages];
+
+		expect(root.getRlmTokenBudgetStatus()).toMatchObject({ config: null, source: "default", exhausted: false });
+		await expect(root.setRlmTokenBudget({ totalTokens: 0 })).rejects.toThrow("positive integer");
+
+		await root.setRlmTokenBudget({ totalTokens: 1000 });
+
+		expect(root.getRlmTokenBudgetStatus()).toMatchObject({
+			config: { totalTokens: 1000 },
+			source: "chat",
+			depth: 0,
+			// Depth 0 is never capped; the whole budget is the pool it may grant to subagents.
+			allowanceTokens: null,
+			subtreePoolTokens: 1000,
+		});
+		expect(root.messages).toEqual(originalMessages);
+		const stateEntries = root.sessionManager
+			.getBranch()
+			.filter((entry) => entry.type === "custom" && entry.customType === "rlm_token_budget_state");
+		expect(stateEntries.at(-1)).toMatchObject({ data: { config: { totalTokens: 1000 } } });
+	});
+
+	it("disables budgeting for the chat and records the opt-out", async () => {
+		const settingsManager = SettingsManager.create(tempDir, tempDir);
+		settingsManager.setRlmTokenBudget({ totalTokens: 900 });
+		const root = createSession({ settingsManager });
+
+		expect(root.getRlmTokenBudgetStatus()).toMatchObject({ source: "global", subtreePoolTokens: 900 });
+
+		await root.setRlmTokenBudget(undefined);
+
+		expect(root.getRlmTokenBudgetStatus()).toMatchObject({ config: null, source: "chat", allowanceTokens: null });
+	});
+
+	it("resolves the budget with chat over inherited over global", async () => {
+		const settingsManager = SettingsManager.create(tempDir, tempDir);
+		settingsManager.setRlmTokenBudget({ totalTokens: 900 });
+
+		const inherited = createSession({
+			settingsManager,
+			depth: 1,
+			maxDepth: 3,
+			tokenBudget: { totalTokens: 400 },
+			tokenAllowance: 400,
+		});
+		expect(inherited.getRlmTokenBudgetStatus()).toMatchObject({ source: "inherited", allowanceTokens: 400 });
+	});
+
+	it("never lets a funded child raise its own allowance above the parent grant", async () => {
+		const child = createSession({
+			depth: 1,
+			maxDepth: 3,
+			tokenBudget: { totalTokens: 1000 },
+			tokenAllowance: 100,
+		});
+		expect(child.getRlmTokenBudgetStatus().allowanceTokens).toBe(100);
+
+		await child.setRlmTokenBudget({ totalTokens: 1_000_000 });
+
+		expect(child.getRlmTokenBudgetStatus().allowanceTokens).toBe(100);
+	});
+
+	it("refuses to spawn a subagent once the session allowance is spent", async () => {
+		// Only a funded subagent is capped; depth 0 is never stopped by a budget.
+		const root = createSession({
+			depth: 1,
+			streamFn: () => streamAnswer("done"),
+			tokenBudget: { totalTokens: 10 },
+			tokenAllowance: 10,
+			maxDepth: 3,
+		});
+
+		await root.prompt("burn the allowance");
+		await root.agent.waitForIdle();
+
+		expect(root.getRlmTokenBudgetStatus().exhausted).toBe(true);
+		await expect(root.runRlmChild("spawn me")).rejects.toThrow(/RLM token budget exhausted/);
+	});
+
+	it("refuses to spawn once the split subtree pool is drained", async () => {
+		const root = createSession({
+			maxDepth: 3,
+			tokenBudget: { totalTokens: 8 },
+			tokenAllowance: 8,
+		});
+
+		expect(root.getRlmTokenBudgetStatus().subtreePoolTokens).toBe(8);
+		await root.runRlmChild("first child takes the whole pool");
+
+		await expect(root.runRlmChild("second child")).rejects.toThrow(/RLM token budget exhausted at depth 1/);
+	});
+
+	it("stops the agent loop at the turn boundary when the allowance is spent", async () => {
+		let turns = 0;
+		const root = createSession({
+			depth: 1,
+			maxDepth: 3,
+			tokenBudget: { totalTokens: 5 },
+			tokenAllowance: 5,
+			streamFn: () => {
+				turns++;
+				const stream = createAssistantMessageEventStream();
+				queueMicrotask(() => {
+					stream.push({
+						type: "done",
+						reason: "stop",
+						message: assistantMessage(`turn ${turns}`, usage(50, 50)),
+					});
+				});
+				return stream;
+			},
+		});
+
+		await root.prompt("go");
+		await root.agent.waitForIdle();
+
+		const status = root.getRlmTokenBudgetStatus();
+		expect(status.exhausted).toBe(true);
+		expect(status.tokensUsed).toBeGreaterThanOrEqual(5);
+		// The turn that crossed the allowance is preserved; the loop simply does not start another.
+		expect(root.messages.at(-1)).toMatchObject({ role: "assistant", stopReason: "stop" });
+	});
+
+	it("hands a request-less child what is left of the parent pool", async () => {
+		const captured: Array<number | undefined> = [];
+		const root = createSession({
+			maxDepth: 3,
+			tokenBudget: { totalTokens: 1000 },
+			tokenAllowance: 1000,
+			subagentRuntimeHost: grantCapturingHost((options) => captured.push(options.rlmTokenAllowance)),
+		});
+
+		await root.runRlmChild("first");
+		await vi.waitFor(() => expect(captured).toHaveLength(1));
+
+		// A request-less child takes the undivided pool, leaving nothing for a second.
+		expect(captured[0]).toBe(1000);
+		await expect(root.runRlmChild("second")).rejects.toThrow(/RLM token budget exhausted at depth 1/);
+	});
+
+	it("lets the model set a child token budget that draws from the parent reservation", async () => {
+		const captured: Array<number | undefined> = [];
+		const root = createSession({
+			maxDepth: 3,
+			tokenBudget: { totalTokens: 1000 },
+			tokenAllowance: 1000,
+			subagentRuntimeHost: grantCapturingHost((options) => captured.push(options.rlmTokenAllowance)),
+		});
+
+		// The caller decides how much of the 1000-token pool this child is worth.
+		await root.runRlmChild("expensive child", { token_budget: 900 });
+		await vi.waitFor(() => expect(captured).toHaveLength(1));
+		expect(captured[0]).toBe(900);
+
+		// Only 100 tokens remain, so a second 900-token request cannot be funded.
+		await expect(root.runRlmChild("second", { token_budget: 900 })).rejects.toThrow(
+			/RLM token budget exhausted at depth 1/,
+		);
+	});
+
+	it("validates the model-supplied token budget kwarg", async () => {
+		const root = createSession({ maxDepth: 3 });
+
+		await expect(root.runRlmChild("bad", { token_budget: 0 })).rejects.toThrow(/positive integer/);
+		await expect(root.runRlmChild("bad", { token_budget: "lots" })).rejects.toThrow(/positive integer/);
+	});
+
+	it("publishes the child allowance on subagent snapshots", async () => {
+		const snapshots: Array<{ tokenAllowance?: number }> = [];
+		const root = createSession({
+			maxDepth: 3,
+			tokenBudget: { totalTokens: 1000 },
+			tokenAllowance: 1000,
+		});
+		root.subscribe((event) => {
+			if (event.type === "rlm_child_update") snapshots.push({ tokenAllowance: event.child.tokenAllowance });
+		});
+
+		await root.runRlmChild("child", { token_budget: 400 });
+		await vi.waitFor(() => expect(snapshots.length).toBeGreaterThan(0));
+
+		expect(snapshots[0]?.tokenAllowance).toBe(400);
+	});
+
+	it("funds as much of a requested range as the pool affords", async () => {
+		const captured: Array<number | undefined> = [];
+		const root = createSession({
+			maxDepth: 3,
+			tokenBudget: { totalTokens: 1000 },
+			tokenAllowance: 1000,
+			subagentRuntimeHost: grantCapturingHost((options) => captured.push(options.rlmTokenAllowance)),
+		});
+
+		// The first two children take their full ceiling out of the 1000-token pool.
+		await root.runRlmChild("first", { token_budget: [100, 400] });
+		await root.runRlmChild("second", { token_budget: [100, 400] });
+		await vi.waitFor(() => expect(captured).toHaveLength(2));
+		expect(captured).toEqual([400, 400]);
+
+		// Only 200 remain, so a third child is funded at what is left rather than its ceiling.
+		await root.runRlmChild("third", { token_budget: [100, 400] });
+		await vi.waitFor(() => expect(captured).toHaveLength(3));
+		expect(captured[2]).toBe(200);
+
+		// Nothing left, so a floor of 100 can no longer be met.
+		await expect(root.runRlmChild("fourth", { token_budget: [100, 400] })).rejects.toThrow(
+			/RLM token budget exhausted at depth 1: 0 tokens left to grant, 100 needed/,
+		);
+	});
+
+	it("refuses a child the remaining pool cannot fund to the configured floor", async () => {
+		const root = createSession({
+			maxDepth: 3,
+			tokenBudget: { totalTokens: 1000, minTokens: 400 },
+			subagentRuntimeHost: grantCapturingHost(() => {}),
+		});
+
+		await root.runRlmChild("first", { token_budget: 700 });
+		// 300 left, below the 400-token floor, so a partial grant is refused rather than made.
+		await expect(root.runRlmChild("second", { token_budget: 400 })).rejects.toThrow(
+			/RLM token budget exhausted at depth 1: 300 tokens left to grant, 400 needed/,
+		);
+	});
+
+	it("is completely inert when no token budget is configured", async () => {
+		let turns = 0;
+		const root = createSession({
+			maxDepth: 3,
+			streamFn: (_model, context) => {
+				turns++;
+				const toolResults = context.messages.filter((message) => message.role === "toolResult").length;
+				return streamAnswer(`turn ${turns} after ${toolResults} tool results`);
+			},
+		});
+
+		const status = root.getRlmTokenBudgetStatus();
+		expect(status).toMatchObject({
+			config: null,
+			source: "default",
+			allowanceTokens: null,
+			subtreePoolTokens: null,
+			exhausted: false,
+			tokensUsed: 0,
+		});
+
+		// Spawning is unaffected and no allowance is attached to the child.
+		const handle = await root.runRlmChild("unbudgeted child");
+		expect(handle.rlm_child_id).toBeTruthy();
+
+		// The agent loop runs normally and usage accrues nowhere.
+		await root.prompt("do some work");
+		await root.agent.waitForIdle();
+		expect(root.messages.at(-1)).toMatchObject({ role: "assistant", stopReason: "stop" });
+		expect(root.getRlmTokenBudgetStatus().tokensUsed).toBe(0);
+		expect(root.getRlmTokenBudgetStatus().exhausted).toBe(false);
+	});
+
+	it("does not grant against a pool it has already spent", async () => {
+		const captured: number[] = [];
+		const burn = () => {
+			const stream = createAssistantMessageEventStream();
+			queueMicrotask(() =>
+				stream.push({ type: "done", reason: "stop", message: assistantMessage("work", usage(45_000, 45_000)) }),
+			);
+			return stream;
+		};
+		const child = createSession({
+			depth: 1,
+			maxDepth: 8,
+			tokenBudget: { totalTokens: 100_000 },
+			tokenAllowance: 100_000,
+			streamFn: burn,
+			subagentRuntimeHost: grantCapturingHost((o) => captured.push(o.rlmTokenAllowance as number)),
+		});
+
+		await child.prompt("do the work");
+		await child.agent.waitForIdle();
+		expect(child.getRlmTokenBudgetStatus().tokensUsed).toBe(90_000);
+
+		// The pool has to shrink as tokens are spent, or a subagent keeps delegating a budget it no
+		// longer holds and the overspend compounds at every depth.
+		expect(child.getRlmTokenBudgetStatus().subtreePoolTokens).toBe(10_000);
+		await child.runRlmChild("grandchild");
+		await vi.waitFor(() => expect(captured).toHaveLength(1));
+		expect(captured[0]).toBe(10_000);
+		child.dispose();
+	});
+
+	it("does not refund live grants when navigating branches", async () => {
+		const captured: number[] = [];
+		const root = createSession({
+			maxDepth: 3,
+			tokenBudget: { totalTokens: 1000 },
+			subagentRuntimeHost: grantCapturingHost((o) => captured.push(o.rlmTokenAllowance as number)),
+		});
+		await root.runRlmChild("first", { token_budget: 1000 });
+		await vi.waitFor(() => expect(captured).toHaveLength(1));
+		expect(root.getRlmTokenBudgetStatus().subtreePoolTokens).toBe(0);
+
+		// Grants are facts about children that exist, not per-branch state, so navigation must not
+		// hand the same tokens out twice.
+		(root as unknown as { _reloadRlmTokenBudgetFromBranch(): void })._reloadRlmTokenBudgetFromBranch();
+
+		expect(root.getRlmTokenBudgetStatus().delegatedTokens).toBe(1000);
+		expect(root.getRlmTokenBudgetStatus().subtreePoolTokens).toBe(0);
+		await expect(root.runRlmChild("second", { token_budget: 1000 })).rejects.toThrow(/exhausted/);
+		root.dispose();
+	});
+
+	it("keeps a parent's grant in force when a subagent turns budgeting off", async () => {
+		const child = createSession({
+			depth: 1,
+			maxDepth: 3,
+			tokenBudget: { totalTokens: 1000 },
+			tokenAllowance: 100,
+			subagentRuntimeHost: grantCapturingHost(() => {}),
+		});
+
+		await child.setRlmTokenBudget(undefined);
+
+		// The parent reserved these tokens out of its own pool, so a subagent cannot vote itself more.
+		expect(child.getRlmTokenBudgetStatus().subtreePoolTokens).toBe(100);
+		await expect(child.runRlmChild("grandchild", { token_budget: 5_000_000 })).rejects.toThrow(/exhausted/);
+		child.dispose();
+	});
+
+	it("keeps the kernel env free of budget variables when budgeting is off", () => {
+		const root = createSession({ maxDepth: 3, rlmSessionDir: tempDir });
+
+		const env = (root as unknown as { _rlmKernelEnv(): Record<string, string> })._rlmKernelEnv();
+
+		expect(env.RLM_MAX_DEPTH).toBe("3");
+		expect(env.RLM_TOKEN_ALLOWANCE).toBeUndefined();
+	});
+
+	it("publishes a funded subagent's grant but never a remaining-pool variable", () => {
+		const budgeted = createSession({
+			depth: 1,
+			maxDepth: 3,
+			rlmSessionDir: tempDir,
+			tokenBudget: { totalTokens: 60_000 },
+			tokenAllowance: 20_000,
+		});
+		const root = createSession({ maxDepth: 3, rlmSessionDir: tempDir, tokenBudget: { totalTokens: 60_000 } });
+
+		const childEnv = (budgeted as unknown as { _rlmKernelEnv(): Record<string, string> })._rlmKernelEnv();
+		const rootEnv = (root as unknown as { _rlmKernelEnv(): Record<string, string> })._rlmKernelEnv();
+
+		expect(childEnv.RLM_TOKEN_ALLOWANCE).toBe("20000");
+		// A remaining pool would be absent whenever the budget was set after the kernel started, and
+		// wrong after the first grant, so it is deliberately not published.
+		expect(childEnv.RLM_TOKEN_SUBTREE_POOL).toBeUndefined();
+		expect(rootEnv.RLM_TOKEN_ALLOWANCE).toBeUndefined();
+		expect(rootEnv.RLM_TOKEN_SUBTREE_POOL).toBeUndefined();
+	});
+
+	it("rolls back token-budget state when chat persistence fails", async () => {
+		const root = createSession();
+		const originalPrompt = root.systemPrompt;
+		const flush = vi.spyOn(root.sessionManager, "flushNow").mockImplementation(() => {
+			throw new Error("disk full");
+		});
+
+		await expect(root.setRlmTokenBudget({ totalTokens: 1000 })).rejects.toThrow("disk full");
+		expect(root.getRlmTokenBudgetStatus()).toMatchObject({ config: null, source: "default", allowanceTokens: null });
+		expect(root.systemPrompt).toBe(originalPrompt);
+		expect(
+			root.sessionManager
+				.getBranch()
+				.some((entry) => entry.type === "custom" && entry.customType === "rlm_token_budget_state"),
+		).toBe(false);
+
+		flush.mockRestore();
+		root.sessionManager.flushNow();
+		expect(readFileSync(root.sessionFile!, "utf8")).not.toContain('"customType":"rlm_token_budget_state"');
+	});
+
+	it("reapplies the resolved budget when navigating off a chat override", async () => {
+		const original = createSession();
+		await original.prompt("baseline branch");
+		await original.agent.waitForIdle();
+		const baselineLeafId = original.sessionManager.getLeafId();
+		if (!baselineLeafId) throw new Error("Missing baseline branch leaf");
+		await original.setRlmTokenBudget({ totalTokens: 1000 });
+		const sessionFile = original.sessionFile;
+		if (!sessionFile) throw new Error("Missing persisted session file");
+		original.dispose();
+
+		const resumed = createSession({
+			sessionManager: SessionManager.open(sessionFile, join(tempDir, "sessions")),
+			settingsManager: SettingsManager.inMemory({
+				rlmTokenBudget: { totalTokens: 400 },
+			}),
+		});
+		expect(resumed.getRlmTokenBudgetStatus()).toMatchObject({ source: "chat", subtreePoolTokens: 1000 });
+
+		await expect(resumed.navigateTree(baselineLeafId, { summarize: false })).resolves.toMatchObject({
+			cancelled: false,
+		});
+
+		// The chat override is no longer on this branch, so the global default applies again.
+		expect(resumed.getRlmTokenBudgetStatus()).toMatchObject({ source: "global", subtreePoolTokens: 400 });
+	});
+
+	it("ignores a malformed global token budget instead of failing startup", () => {
+		const root = createSession({
+			settingsManager: SettingsManager.inMemory({
+				rlmTokenBudget: { totalTokens: -5, schedule: "nope", factor: 9 } as never,
+			}),
+		});
+
+		expect(root.getRlmTokenBudgetStatus()).toMatchObject({ config: null, source: "default", allowanceTokens: null });
+	});
+
+	it("bounds everything it grants by the budget, however the caller allocates", async () => {
+		const captured: number[] = [];
+		const root = createSession({
+			maxDepth: 3,
+			tokenBudget: { totalTokens: 1_000_000 },
+			subagentRuntimeHost: grantCapturingHost((options) => {
+				if (options.rlmTokenAllowance !== undefined) captured.push(options.rlmTokenAllowance);
+			}),
+		});
+
+		// Uneven allocation is the point; the pool is still the bound.
+		for (const budget of [500_000, 300_000, 150_000, 50_000]) {
+			await root.runRlmChild(`child ${budget}`, { token_budget: budget });
+		}
+		await vi.waitFor(() => expect(captured).toHaveLength(4));
+
+		expect(captured.reduce((sum, grant) => sum + grant, 0)).toBe(1_000_000);
+		expect(root.getRlmTokenBudgetStatus().subtreePoolTokens).toBe(0);
+		await expect(root.runRlmChild("one too many")).rejects.toThrow(/RLM token budget exhausted at depth 1/);
+	});
+
+	it("does not refill the subtree pool when the budget is re-applied", async () => {
+		const captured: Array<number | undefined> = [];
+		const root = createSession({
+			maxDepth: 3,
+			tokenBudget: { totalTokens: 1000 },
+			tokenAllowance: 1000,
+			subagentRuntimeHost: grantCapturingHost((options) => captured.push(options.rlmTokenAllowance)),
+		});
+
+		await root.runRlmChild("first", { token_budget: 600 });
+		await root.runRlmChild("second", { token_budget: 400 });
+		await vi.waitFor(() => expect(captured).toHaveLength(2));
+		expect(root.getRlmTokenBudgetStatus().subtreePoolTokens).toBe(0);
+
+		// Re-issuing the same budget must not hand the parent a fresh pool.
+		await root.setRlmTokenBudget({ totalTokens: 1000 });
+
+		expect(root.getRlmTokenBudgetStatus().subtreePoolTokens).toBe(0);
+		await expect(root.runRlmChild("third")).rejects.toThrow(/RLM token budget exhausted at depth 1/);
+	});
+
+	it("does not debit the subtree pool when a spawn fails before admission", async () => {
+		const root = createSession({
+			maxDepth: 3,
+			tokenBudget: { totalTokens: 1000 },
+			tokenAllowance: 1000,
+		});
+		expect(root.getRlmTokenBudgetStatus().subtreePoolTokens).toBe(1000);
+
+		// An unknown model selector aborts the spawn after the reservation point used to run.
+		await expect(root.runRlmChild("typo", { model: "typo/typo" })).rejects.toThrow();
+
+		expect(root.getRlmTokenBudgetStatus().subtreePoolTokens).toBe(1000);
+	});
+
+	it("does not re-seed a child from the global default when the chat opted out", async () => {
+		const settingsManager = SettingsManager.create(tempDir, tempDir);
+		settingsManager.setRlmTokenBudget({ totalTokens: 900 });
+		// A subagent whose parent passed nothing down must not inherit the global budget.
+		const child = createSession({ settingsManager, depth: 1, maxDepth: 3 });
+
+		expect(child.getRlmTokenBudgetStatus()).toMatchObject({
+			config: null,
+			source: "inherited",
+			allowanceTokens: null,
+		});
+	});
+
+	it("carries spend across a resume instead of restoring a full allowance", async () => {
+		const original = createSession({
+			depth: 1,
+			maxDepth: 3,
+			tokenBudget: { totalTokens: 400 },
+			tokenAllowance: 400,
+			streamFn: () => {
+				const stream = createAssistantMessageEventStream();
+				queueMicrotask(() =>
+					stream.push({ type: "done", reason: "stop", message: assistantMessage("spend", usage(60, 60)) }),
+				);
+				return stream;
+			},
+		});
+		await original.prompt("burn some budget");
+		await original.agent.waitForIdle();
+		const spent = original.getRlmTokenBudgetStatus().tokensUsed;
+		expect(spent).toBeGreaterThan(0);
+		const sessionFile = original.sessionFile;
+		if (!sessionFile) throw new Error("missing session file");
+		original.sessionManager.flushNow();
+		original.dispose();
+
+		const resumed = createSession({
+			sessionManager: SessionManager.open(sessionFile, join(tempDir, "sessions")),
+			depth: 1,
+			maxDepth: 3,
+			tokenBudget: { totalTokens: 400 },
+			tokenAllowance: 400,
+		});
+
+		expect(resumed.getRlmTokenBudgetStatus().tokensUsed).toBe(spent);
+	});
+
+	it("refuses later prompts once the allowance is spent, and says so each time", async () => {
+		let turns = 0;
+		const events: number[] = [];
+		const root = createSession({
+			depth: 1,
+			maxDepth: 3,
+			tokenBudget: { totalTokens: 50 },
+			tokenAllowance: 50,
+			streamFn: () => {
+				turns++;
+				const stream = createAssistantMessageEventStream();
+				queueMicrotask(() =>
+					stream.push({ type: "done", reason: "stop", message: assistantMessage(`turn ${turns}`, usage(80, 80)) }),
+				);
+				return stream;
+			},
+		});
+		root.subscribe((event) => {
+			if (event.type === "rlm_token_budget_exhausted") events.push(event.allowanceTokens);
+		});
+
+		await root.prompt("first");
+		await root.agent.waitForIdle();
+		const turnsAfterFirst = turns;
+		expect(root.getRlmTokenBudgetStatus().exhausted).toBe(true);
+		expect(events).toHaveLength(1);
+
+		await root.prompt("second");
+		await root.agent.waitForIdle();
+
+		// A later prompt neither burns a charged turn nor fails silently.
+		expect(turns).toBe(turnsAfterFirst);
+		expect(events.length).toBeGreaterThanOrEqual(2);
+		expect(events.at(-1)).toBe(50);
+	});
+
+	it("states the allowance and the budgeting doctrine in the system prompt", () => {
+		const root = createSession({
+			maxDepth: 3,
+			tokenBudget: { totalTokens: 1000 },
+			tokenAllowance: 1000,
+		});
+
+		expect(root.systemPrompt).toContain("An RLM token budget is active");
+		expect(root.systemPrompt).toContain("1000");
+		// The capability has to be in the prompt or the model cannot make it default behaviour.
+		expect(root.systemPrompt).toContain("token_budget=200000");
+		expect(root.systemPrompt).toContain("bounds that child and every descendant it spawns");
+	});
+
+	it("states the configured budget rather than a balance that grants would leave stale", async () => {
+		const root = createSession({
+			maxDepth: 3,
+			tokenBudget: { totalTokens: 1000 },
+			subagentRuntimeHost: grantCapturingHost(() => {}),
+		});
+		const before = root.systemPrompt;
+		expect(before).toContain("1000 tokens are available for the subagents you spawn");
+
+		await root.runRlmChild("child", { token_budget: 600 });
+		await vi.waitFor(() => expect(root.getRlmTokenBudgetStatus().subtreePoolTokens).toBe(400));
+
+		// Grants land mid-turn, so a balance printed here would already be wrong; the prompt keeps the
+		// configured figure and tells the model to subtract what it has granted.
+		expect(root.systemPrompt).toBe(before);
+		expect(root.systemPrompt).toContain("subtract what you have already granted");
+		expect(root.systemPrompt).not.toContain("400 tokens are available");
+	});
+
+	it("tells a funded subagent the grant it was given", () => {
+		const child = createSession({
+			depth: 1,
+			maxDepth: 3,
+			tokenBudget: { totalTokens: 1000 },
+			tokenAllowance: 250,
+		});
+
+		expect(child.systemPrompt).toContain("you were granted 250 tokens");
+		expect(child.systemPrompt).toContain("stops your run at the next turn boundary");
+	});
+
+	it("rejects a floor no child could ever be funded at", async () => {
+		const root = createSession({ maxDepth: 3 });
+
+		await expect(root.setRlmTokenBudget({ totalTokens: 1000, minTokens: 5000 })).rejects.toThrow(
+			/floor 5000 exceeds the 1000-token budget/,
+		);
+	});
+
+	it("budgets a child from a bare rlm.run call with no configured budget", async () => {
+		const captured: Array<{ allowance?: number; total?: number }> = [];
+		const root = createSession({
+			maxDepth: 3,
+			subagentRuntimeHost: grantCapturingHost((options) =>
+				captured.push({ allowance: options.rlmTokenAllowance, total: options.rlmTokenBudget?.totalTokens }),
+			),
+		});
+		expect(root.getRlmTokenBudgetStatus().config).toBeNull();
+
+		await root.runRlmChild("scoped delegation", { token_budget: 200_000 });
+		await vi.waitFor(() => expect(captured).toHaveLength(1));
+
+		// No global or chat budget needed: the grant governs that child's whole subtree.
+		expect(captured[0]).toEqual({ allowance: 200_000, total: 200_000 });
+	});
+
+	it("makes a grant one pot: spendable in full, reduced only by what is delegated", async () => {
+		const child = createSession({
+			depth: 1,
+			maxDepth: 3,
+			tokenBudget: { totalTokens: 200_000 },
+			tokenAllowance: 200_000,
+		});
+		// Nothing is stranded on a subagent that never delegates.
+		expect(child.getRlmTokenBudgetStatus().allowanceTokens).toBe(200_000);
+
+		const funded = createSession({
+			depth: 1,
+			maxDepth: 3,
+			tokenBudget: { totalTokens: 1000 },
+			tokenAllowance: 1000,
+			subagentRuntimeHost: grantCapturingHost(() => {}),
+		});
+		expect(funded.getRlmTokenBudgetStatus().allowanceTokens).toBe(1000);
+
+		// Every token handed to a child is one this session can no longer spend itself.
+		await funded.runRlmChild("first", { token_budget: 250 });
+		await vi.waitFor(() => expect(funded.getRlmTokenBudgetStatus().allowanceTokens).toBe(750));
+		await funded.runRlmChild("second", { token_budget: 750 });
+		await vi.waitFor(() => expect(funded.getRlmTokenBudgetStatus().allowanceTokens).toBe(0));
+
+		await expect(funded.runRlmChild("third")).rejects.toThrow(/RLM token budget/);
+	});
+
+	it("never caps the main thread, only what it delegates", async () => {
+		let turns = 0;
+		const root = createSession({
+			maxDepth: 3,
+			tokenBudget: { totalTokens: 100 },
+			streamFn: () => {
+				turns++;
+				const stream = createAssistantMessageEventStream();
+				queueMicrotask(() =>
+					stream.push({
+						type: "done",
+						reason: "stop",
+						message: assistantMessage(`turn ${turns}`, usage(500, 500)),
+					}),
+				);
+				return stream;
+			},
+		});
+
+		// The whole budget is delegable and depth 0 itself is unbounded.
+		expect(root.getRlmTokenBudgetStatus()).toMatchObject({ allowanceTokens: null, subtreePoolTokens: 100 });
+
+		// Spending far beyond the budget in the thread never exhausts or stops it.
+		await root.prompt("first");
+		await root.agent.waitForIdle();
+		await root.prompt("second");
+		await root.agent.waitForIdle();
+
+		expect(turns).toBe(2);
+		expect(root.getRlmTokenBudgetStatus().exhausted).toBe(false);
+		expect(root.getRlmTokenBudgetStatus().allowanceTokens).toBeNull();
 	});
 
 	it("applies max-depth immediately while a turn streams without aborting or entering the transcript", async () => {

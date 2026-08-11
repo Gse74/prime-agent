@@ -101,6 +101,7 @@ import {
 import { ORPHAN_PROCESS_JOURNAL_ENV } from "../../core/orphan-process-journal.js";
 import { PromptAdmissionCancelledError, waitForPromptAdmission } from "../../core/prompt-admission.js";
 import type { CreateRlmSubagentRuntimeOptions, SubagentRuntimeHost } from "../../core/rlm-runtime.js";
+import { isRlmTokenBudgetConfig, type RlmTokenBudgetConfig } from "../../core/rlm-token-budget.js";
 import {
 	canPassivateSession,
 	type IdleEvictionMinutes,
@@ -318,6 +319,8 @@ const DAEMON_COMMAND_TYPES: ReadonlySet<string> = new Set([
 	"set_session_name",
 	"get_rlm_max_depth_status",
 	"set_rlm_max_depth",
+	"get_rlm_token_budget_status",
+	"set_rlm_token_budget",
 	"rename_saved_session",
 	"delete_saved_session",
 	"get_session_context",
@@ -385,6 +388,9 @@ interface PersistedRlmSubagentRegistryEntry {
 	parentSessionFile?: string;
 	rlmDepth?: number;
 	rlmMaxDepth?: number;
+	/** Budget config and grant, so a rehydrated subagent is not silently unbudgeted. */
+	rlmTokenBudget?: RlmTokenBudgetConfig;
+	rlmTokenAllowance?: number;
 	rlmParentNodeId?: string;
 	prompt?: string;
 	spawnCode?: string;
@@ -923,6 +929,8 @@ export class AgentDaemon {
 			sessionFile: string;
 			rlmDepth: number;
 			rlmMaxDepth: number;
+			rlmTokenBudget?: RlmTokenBudgetConfig;
+			rlmTokenAllowance?: number;
 			rlmParentNodeId?: string;
 			prompt?: string;
 			spawnCode?: string;
@@ -942,6 +950,8 @@ export class AgentDaemon {
 			...(parentSession.sessionFile ? { parentSessionFile: parentSession.sessionFile } : {}),
 			rlmDepth: input.rlmDepth,
 			rlmMaxDepth: input.rlmMaxDepth,
+			...(input.rlmTokenBudget ? { rlmTokenBudget: input.rlmTokenBudget } : {}),
+			...(input.rlmTokenAllowance !== undefined ? { rlmTokenAllowance: input.rlmTokenAllowance } : {}),
 			...(input.rlmParentNodeId ? { rlmParentNodeId: input.rlmParentNodeId } : {}),
 			...(input.prompt ? { prompt: input.prompt } : {}),
 			...(input.spawnCode ? { spawnCode: input.spawnCode } : {}),
@@ -1016,6 +1026,11 @@ export class AgentDaemon {
 					typeof entry.sessionFile !== "string" ||
 					(entry.status !== "running" && entry.status !== "completed" && entry.status !== "deleted") ||
 					(entry.rlmDepth !== undefined && (!Number.isSafeInteger(entry.rlmDepth) || entry.rlmDepth < 0)) ||
+					(entry.rlmTokenBudget !== undefined && !isRlmTokenBudgetConfig(entry.rlmTokenBudget)) ||
+					// A fully delegated child legitimately reaches an allowance of 0, so only a negative or
+					// non-integer value is malformed. Rejecting 0 dropped completed children from the tree.
+					(entry.rlmTokenAllowance !== undefined &&
+						(!Number.isSafeInteger(entry.rlmTokenAllowance) || entry.rlmTokenAllowance < 0)) ||
 					(entry.rlmMaxDepth !== undefined && (!Number.isSafeInteger(entry.rlmMaxDepth) || entry.rlmMaxDepth < 0))
 				) {
 					continue;
@@ -2223,6 +2238,7 @@ export class AgentDaemon {
 				if (state.runtime.metadata.rehydratedCompleted) return true;
 				const metadata = state.runtime.metadata;
 				const model = session.model;
+				const budget = session.getRlmTokenBudgetStatus();
 				return this.recordRlmSubagentRegistryEntry(parentState, {
 					childId,
 					sessionName: session.sessionName ?? childId,
@@ -2230,6 +2246,11 @@ export class AgentDaemon {
 					sessionFile: state.runtime.session.sessionFile,
 					rlmDepth: session.rlmDepth,
 					rlmMaxDepth: session.rlmMaxDepth,
+					rlmTokenBudget: budget.config ?? undefined,
+					// The grant the parent reserved, not what is left of it. Recording the remainder made
+					// rehydration subtract the same delegations twice, shrinking a resumed child's budget.
+					rlmTokenAllowance:
+						budget.allowanceTokens === null ? undefined : budget.allowanceTokens + budget.delegatedTokens,
 					rlmParentNodeId: metadata.rlmParentNodeId,
 					prompt: metadata.prompt && metadata.prompt.length <= 4096 ? metadata.prompt : undefined,
 					spawnCode: metadata.spawnCode,
@@ -2397,6 +2418,8 @@ export class AgentDaemon {
 						sessionFile: runtime.session.sessionFile,
 						rlmDepth: options.rlmDepth,
 						rlmMaxDepth: options.rlmMaxDepth,
+						rlmTokenBudget: options.rlmTokenBudget,
+						rlmTokenAllowance: options.rlmTokenAllowance,
 						rlmParentNodeId: options.rlmParentNodeId,
 						prompt: options.prompt.length <= 4096 ? options.prompt : undefined,
 						spawnCode: options.spawnCode,
@@ -2757,6 +2780,8 @@ export class AgentDaemon {
 								? resolveSessionRlmDepth(sessionManager.getHeader() ?? {}, entry.sessionFile)
 								: 1),
 						rlmMaxDepth: entry.rlmMaxDepth,
+						rlmTokenBudget: entry.rlmTokenBudget,
+						rlmTokenAllowance: entry.rlmTokenAllowance,
 						rlmParentNodeId: entry.rlmParentNodeId ?? entry.childId,
 					},
 					runtimeMetadata: {
@@ -4469,6 +4494,19 @@ export class AgentDaemon {
 				const state = this.getSessionState(command.activeSessionId);
 				const result = await state.runtime.session.setRlmMaxDepth(command.maxDepth, { global: command.global });
 				return success(command.id, "set_rlm_max_depth", result);
+			}
+
+			case "get_rlm_token_budget_status": {
+				const state = this.getSessionState(command.activeSessionId);
+				return success(command.id, "get_rlm_token_budget_status", state.runtime.session.getRlmTokenBudgetStatus());
+			}
+
+			case "set_rlm_token_budget": {
+				const state = this.getSessionState(command.activeSessionId);
+				const result = await state.runtime.session.setRlmTokenBudget(command.config ?? undefined, {
+					global: command.global,
+				});
+				return success(command.id, "set_rlm_token_budget", result);
 			}
 
 			case "get_session_context": {

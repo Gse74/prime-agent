@@ -114,6 +114,12 @@ import { parseNewSessionCommand } from "../../core/new-session-command.js";
 import { resolvePrimeAgentTracesBaseUrl } from "../../core/prime-inference-auth.js";
 import { resolvePrimeInferencePostLoginModelAction } from "../../core/prime-inference-model-selection.js";
 import { parseCommandArgs } from "../../core/prompt-templates.js";
+import {
+	parseRlmTokenBudgetCommand,
+	type RlmTokenBudgetCommand,
+	type RlmTokenBudgetConfig,
+	type RlmTokenBudgetStatus,
+} from "../../core/rlm-token-budget.js";
 import { formatMissingSessionCwdPrompt, MissingSessionCwdError } from "../../core/session-cwd.js";
 import { SessionImportFileNotFoundError } from "../../core/session-import-errors.js";
 import { parseSkillBlock } from "../../core/skill-blocks.js";
@@ -812,6 +818,28 @@ export interface InteractiveModeRunResult {
 export function formatAgentDepthLabel(depth: number | undefined, hasChildren: boolean): string | undefined {
 	if (depth === undefined || (depth === 0 && !hasChildren)) return undefined;
 	return `depth ${depth}`;
+}
+
+/** Reports only the bounds the user actually configured, so an unbounded budget never reads as bounded. */
+function formatRlmTokenBudgetBounds(config: RlmTokenBudgetConfig): string[] {
+	return [
+		...(config.minTokens === undefined ? [] : [`floor=${config.minTokens}`]),
+		...(config.maxTokens === undefined ? [] : [`ceiling=${config.maxTokens}`]),
+	];
+}
+
+/** The depth-local half of a budget report: what this session may spend, and what it has spent. */
+function formatRlmTokenBudgetSession(status: RlmTokenBudgetStatus): string {
+	const remaining = status.subtreePoolTokens;
+	if (status.allowanceTokens === null) {
+		// Depth 0: the thread itself is never capped, so report only what is left to delegate.
+		const left = remaining === null ? "unlimited" : `${remaining} left to grant`;
+		return `subagents: ${status.delegatedTokens} granted, ${left}`;
+	}
+	const pool = remaining === null ? "" : `; ${status.delegatedTokens} granted to subagents, ${remaining} left`;
+	return `this subagent: ${status.tokensUsed}/${status.allowanceTokens} used at depth ${status.depth}${pool}${
+		status.exhausted ? " (exhausted)" : ""
+	}`;
 }
 
 export class InteractiveMode {
@@ -4730,6 +4758,11 @@ export class InteractiveMode {
 					await this.handleRlmMaxDepthCommand(commandArgs);
 					return;
 				}
+				if (commandName === "rlm-token-budget") {
+					this.editor.setText("");
+					await this.handleRlmTokenBudgetCommand(commandArgs);
+					return;
+				}
 				if (commandName === "session" && !commandArgs) {
 					this.echoLocalCommand(text);
 					await this.handleSessionCommand();
@@ -5709,6 +5742,10 @@ export class InteractiveMode {
 
 			case "goal_update":
 				this.handleGoalUpdate(event.goal);
+				break;
+
+			case "rlm_token_budget_exhausted":
+				this.showRlmTokenBudgetExhausted(event);
 				break;
 
 			case "refine_failed":
@@ -9115,6 +9152,80 @@ export class InteractiveMode {
 			if (result.globalError) {
 				this.showError(
 					`RLM max depth set for this chat, but the global default was not saved: ${result.globalError}`,
+				);
+			}
+		} catch (error) {
+			this.showError(error instanceof Error ? error.message : String(error));
+		}
+	}
+
+	/** Dim, unobtrusive one-off notice in the chat transcript. */
+	private showDimNotice(text: string): void {
+		this.chatContainer.addChild(new Spacer(1));
+		this.chatContainer.addChild(new Text(theme.fg("dim", text), 1, 0));
+		this.ui.requestRender();
+	}
+
+	/**
+	 * The loop ends at a turn boundary once the allowance is spent, which is otherwise
+	 * indistinguishable from the model deciding it is done.
+	 */
+	private showRlmTokenBudgetExhausted(
+		event: Extract<AgentConnectionSessionEvent, { type: "rlm_token_budget_exhausted" }>,
+	): void {
+		const notice = [
+			`Subagent at depth ${event.depth} spent its token budget: ${event.tokensUsed} of ${event.allowanceTokens} granted.`,
+			"It stopped at the end of its turn and will not start further work.",
+			"Grant more with /rlm-token-budget <tokens> or turn budgeting off with /rlm-token-budget off.",
+		].join("\n");
+		this.showDimNotice(notice);
+	}
+
+	private formatRlmTokenBudgetStatus(status: RlmTokenBudgetStatus): string {
+		if (!status.config) {
+			return `RLM token budget: off (${status.source})`;
+		}
+		const parts = [
+			`RLM token budget: ${status.config.totalTokens} tokens for subagents`,
+			...formatRlmTokenBudgetBounds(status.config),
+			`(${status.source})`,
+		];
+		return `${parts.join(" ")}\n  ${formatRlmTokenBudgetSession(status)}`;
+	}
+
+	private async handleRlmTokenBudgetCommand(args: string): Promise<void> {
+		let command: RlmTokenBudgetCommand;
+		try {
+			command = parseRlmTokenBudgetCommand(args);
+		} catch (error) {
+			this.showWarning(error instanceof Error ? error.message : String(error));
+			return;
+		}
+
+		if (command.kind === "status") {
+			try {
+				const status = await this.agentConnection.getRlmTokenBudgetStatus();
+				this.showDimNotice(this.formatRlmTokenBudgetStatus(status));
+			} catch (error) {
+				this.showError(error instanceof Error ? error.message : String(error));
+			}
+			return;
+		}
+
+		const config = command.kind === "off" ? undefined : command.config;
+		try {
+			const result = await this.agentConnection.setRlmTokenBudget(config, { global: command.global });
+			const summary = config
+				? [
+						`RLM token budget set: ${config.totalTokens} tokens for subagents`,
+						...formatRlmTokenBudgetBounds(config),
+					].join(", ")
+				: "RLM token budget disabled";
+			const applied = config ? `\n  ${formatRlmTokenBudgetSession(result)}` : "";
+			this.showDimNotice(`${summary}${result.globalSaved ? " and saved as global default" : ""}${applied}`);
+			if (result.globalError) {
+				this.showError(
+					`RLM token budget set for this chat, but the global default was not saved: ${result.globalError}`,
 				);
 			}
 		} catch (error) {

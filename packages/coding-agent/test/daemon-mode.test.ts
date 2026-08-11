@@ -19,6 +19,7 @@ import {
 	createDefaultRlmSubagentSessionName,
 	type SubagentRuntimeHost,
 } from "../src/core/rlm-runtime.js";
+import type { RlmTokenBudgetConfig, RlmTokenBudgetStatus } from "../src/core/rlm-token-budget.js";
 import { canonicalSessionPath } from "../src/core/session-lease.js";
 import { readSessionInfo, type SessionInfo, SessionManager } from "../src/core/session-manager.js";
 import type { ActiveSessionState, DaemonSocketClient } from "../src/modes/daemon/active-session-state.js";
@@ -45,7 +46,56 @@ import {
 import type { SessionSummary } from "../src/modes/daemon/daemon-session-list.js";
 import { DAEMON_WORKER_SUPERVISOR_SOCKET_ENV } from "../src/modes/daemon/daemon-worker-protocol.js";
 
+/** Session doubles must project an RLM budget the way AgentSession does; none of these carry one. */
+function idleRlmTokenBudgetStatus(): RlmTokenBudgetStatus {
+	return {
+		config: null,
+		source: "default",
+		depth: 0,
+		allowanceTokens: null,
+		tokensUsed: 0,
+		subtreePoolTokens: null,
+		delegatedTokens: 0,
+		exhausted: false,
+	};
+}
+
 describe("daemon mode helpers", () => {
+	it("keeps registry entries whose grant is fully delegated", async () => {
+		const tempDir = mkdtempSync(join(tmpdir(), "prime-agent-registry-zero-allowance-"));
+		const daemon = new AgentDaemon(join(tempDir, "probe.sock"), {
+			defaultSessionConfig: { agentDir: tempDir, cwd: tempDir, sessionDir: join(tempDir, "sessions") },
+			createRuntime: (async () => {
+				throw new Error("unused");
+			}) as never,
+		});
+		const internals = daemon as unknown as {
+			readLatestRlmSubagentRegistryPath(path: string): Promise<Array<{ childId: string; status: string }>>;
+		};
+		const registry = join(tempDir, "rlm-subagents.jsonl");
+		// A child that delegated its whole grant legitimately ends on an allowance of 0.
+		writeFileSync(
+			registry,
+			`${JSON.stringify({
+				type: "rlm_subagent",
+				childId: "child-1",
+				sessionName: "worker",
+				sessionDir: join(tempDir, "child"),
+				sessionFile: join(tempDir, "child", "session.jsonl"),
+				rlmDepth: 1,
+				rlmTokenAllowance: 0,
+				status: "completed",
+				createdAt: 1,
+				updatedAt: "2026-01-01T00:00:00.000Z",
+			})}\n`,
+		);
+
+		const entries = await internals.readLatestRlmSubagentRegistryPath(registry);
+
+		expect(entries).toHaveLength(1);
+		expect(entries[0]?.status).toBe("completed");
+	});
+
 	it("preserves envelope client identity while registering prompt admission", () => {
 		const daemon = new AgentDaemon("/tmp/unused-daemon.sock", {
 			defaultSessionConfig: { agentDir: "/tmp", cwd: "/tmp" },
@@ -458,6 +508,7 @@ describe("daemon mode helpers", () => {
 				isStreaming: false,
 				unfinishedActionCount: 0,
 				hasRunningRlmChildren: () => false,
+				getRlmTokenBudgetStatus: idleRlmTokenBudgetStatus,
 			},
 		} as never;
 		const internals = daemon as unknown as {
@@ -513,6 +564,7 @@ describe("daemon mode helpers", () => {
 					isSessionActive: false,
 					unfinishedActionCount: 0,
 					hasRunningRlmChildren: () => false,
+					getRlmTokenBudgetStatus: idleRlmTokenBudgetStatus,
 				},
 			} as never;
 			const child = {
@@ -771,6 +823,7 @@ describe("daemon mode helpers", () => {
 				state: { pendingToolCalls: new Set(), streamingMessage: undefined },
 				thinkingLevel: "off",
 				hasRunningRlmChildren: () => false,
+				getRlmTokenBudgetStatus: idleRlmTokenBudgetStatus,
 				getSessionActionSnapshot: () => ({ queuedCount: 0, steering: [], followUps: [] }),
 			});
 			const childRuntime = await internals.createRlmSubagentRuntime(parentState, {
@@ -2448,6 +2501,7 @@ describe("daemon mode helpers", () => {
 				messages: [],
 				state: { pendingToolCalls: new Set(), streamingMessage: undefined },
 				hasRunningRlmChildren: () => false,
+				getRlmTokenBudgetStatus: idleRlmTokenBudgetStatus,
 			},
 		} as never;
 		const internals = daemon as unknown as {
@@ -2683,6 +2737,7 @@ describe("daemon mode helpers", () => {
 					messages: [],
 					state: { pendingToolCalls: new Set(), streamingMessage: undefined },
 					hasRunningRlmChildren: () => false,
+					getRlmTokenBudgetStatus: idleRlmTokenBudgetStatus,
 					getSessionActionSnapshot: () => ({ queuedCount: 0, steering: [], followUps: [] }),
 				},
 			} as never;
@@ -8368,6 +8423,70 @@ describe("daemon mode helpers", () => {
 		expect(setRlmMaxDepth).toHaveBeenCalledWith(3, { global: true });
 	});
 
+	it("gets and sets the RLM token budget directly on the active session", async () => {
+		const daemon = new AgentDaemon("/tmp/prime-agent-test.sock", {
+			defaultSessionConfig: { agentDir: "/tmp/prime-agent-test-agent", cwd: "/tmp" },
+			createRuntime: async () => {
+				throw new Error("unexpected runtime creation");
+			},
+		});
+		const config: RlmTokenBudgetConfig = { totalTokens: 500_000 };
+		const status: RlmTokenBudgetStatus = {
+			config,
+			source: "chat",
+			depth: 0,
+			allowanceTokens: 250_000,
+			tokensUsed: 1_000,
+			subtreePoolTokens: 250_000,
+			delegatedTokens: 0,
+			exhausted: false,
+		};
+		const getRlmTokenBudgetStatus = vi.fn(() => status);
+		const setRlmTokenBudget = vi.fn(
+			async (next: RlmTokenBudgetConfig | undefined, options?: { global?: boolean }) => ({
+				...status,
+				config: next ?? null,
+				globalSaved: options?.global === true,
+			}),
+		);
+		const state = makeState("active-1") as ActiveSessionState;
+		(state.runtime as { session: unknown }).session = { getRlmTokenBudgetStatus, setRlmTokenBudget };
+		const internals = daemon as unknown as {
+			sessions: Map<string, ActiveSessionState>;
+			handleCommand(client: DaemonSocketClient, command: DaemonCommand): Promise<unknown>;
+		};
+		internals.sessions.set(state.activeSessionId, state);
+		const client = makeClient("client-1", state.activeSessionId);
+
+		await expect(
+			internals.handleCommand(client, {
+				type: "get_rlm_token_budget_status",
+				activeSessionId: state.activeSessionId,
+			}),
+		).resolves.toMatchObject({ success: true, data: { config, source: "chat", allowanceTokens: 250_000 } });
+		expect(getRlmTokenBudgetStatus).toHaveBeenCalledTimes(1);
+
+		await expect(
+			internals.handleCommand(client, {
+				type: "set_rlm_token_budget",
+				activeSessionId: state.activeSessionId,
+				config,
+				global: true,
+			}),
+		).resolves.toMatchObject({ success: true, data: { config, globalSaved: true } });
+		expect(setRlmTokenBudget).toHaveBeenCalledWith(config, { global: true });
+
+		// A null config on the wire disables budgeting for the chat.
+		await expect(
+			internals.handleCommand(client, {
+				type: "set_rlm_token_budget",
+				activeSessionId: state.activeSessionId,
+				config: null,
+			}),
+		).resolves.toMatchObject({ success: true, data: { config: null, globalSaved: false } });
+		expect(setRlmTokenBudget).toHaveBeenLastCalledWith(undefined, { global: undefined });
+	});
+
 	it.each([
 		{
 			name: "defers busy heartbeat cron jobs instead of queueing a follow-up",
@@ -9796,6 +9915,7 @@ function makePersistedRlmDaemonFixture(
 			unfinishedActionCount: 0,
 			state: { pendingToolCalls: new Set() },
 			hasRunningRlmChildren: () => false,
+			getRlmTokenBudgetStatus: idleRlmTokenBudgetStatus,
 			getSessionActionSnapshot: () => ({ queuedCount: 0, steering: [], followUps: [] }),
 			sessionActions: { queuedCount: 0, steering: [], followUps: [] },
 			acceptAgentMessagePrompt,
@@ -9848,6 +9968,7 @@ function makeRuntimeSession(
 		},
 		setSubagentRuntimeHost: vi.fn(),
 		getRlmChildRunStatus: vi.fn(() => "running"),
+		getRlmTokenBudgetStatus: idleRlmTokenBudgetStatus,
 		registerRlmChildSession: vi.fn(() => true),
 		releaseRlmChildSession: vi.fn(() => vi.fn()),
 		subscribe: vi.fn(() => vi.fn()),
@@ -9905,6 +10026,7 @@ function makeAgentFamilyState(
 				getHeader: () => ({ created: new Date(0).toISOString() }),
 			},
 			hasRunningRlmChildren: () => false,
+			getRlmTokenBudgetStatus: idleRlmTokenBudgetStatus,
 			getSessionActionSnapshot: () => ({ queuedCount: 0, steering: [], followUps: [] }),
 			acceptAgentMessagePrompt,
 		},

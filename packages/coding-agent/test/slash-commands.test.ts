@@ -30,6 +30,20 @@ describe("built-in slash commands", () => {
 		});
 	});
 
+	test("describes the /rlm-token-budget grammar", () => {
+		expect(BUILTIN_SLASH_COMMANDS.find((command) => command.name === "rlm-token-budget")).toMatchObject({
+			description:
+				"Set/view the per-chat persistent token budget this chat may spend on subagents; never interrupts or queues the running turn",
+			argumentHint: "[off|<tokens>|<floor>-<ceiling> [--floor <tokens>] [--ceiling <tokens>] [--global]]",
+			takesArgument: true,
+		});
+	});
+
+	test("keeps /rlm-token-budget out of the queued session-command set", () => {
+		expect(isSessionSlashCommandName("rlm-token-budget")).toBe(false);
+		expect(parseSessionSlashCommand("/rlm-token-budget 500k")).toBeUndefined();
+	});
+
 	test("exposes heartbeat syntax guidance", () => {
 		expect(BUILTIN_SLASH_COMMANDS.find((command) => command.name === "heartbeat")).toMatchObject({
 			description:
