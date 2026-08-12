@@ -68,6 +68,8 @@ describe("buildRlmPrompt", () => {
 				"",
 				'When running shell commands from IPython, prefer `await bash("...")` over `%%bash` cells: it keeps the kernel event loop responsive to interrupts, cleans up its managed process group on interruption, and bounds captured stdout/stderr. `%%bash` cells block the kernel until the command finishes. If you do use `%%bash`, it must be the first line of the code cell: no comments, spaces, blank lines, imports, or Python statements before it. Avoid `!cmd` shell escapes for project commands so shell behavior is explicit and multi-line commands share one shell context.',
 				"",
+				'For a long command, start it as an asyncio task so it can keep running without holding the turn open. For example: `check = asyncio.create_task(bash("npm run check", timeout=1800))`. End your turn, then inspect `check.done()` in a later cell and call `check.result()` once it completes instead of waiting with sleep loops.',
+				"",
 				"Important: do not install dependencies into the IPython kernel just to make an external project import or run there. If a project import, test, script, CLI, or dependency check is needed, run it through that project's own environment and normal command interface. For example, in a Python repo use its documented commands, `uv run ...`, `.venv/bin/python ...`, or the active project interpreter from the repo root. Treat failures from that native environment as the relevant result.",
 				"",
 				"Use Python for reading, searching, and editing files — it gives you reusable variables you can slice, filter, and act on without re-reading. Always assign read/search results to named variables so you can revisit them later.",
@@ -99,6 +101,7 @@ describe("buildRlmPrompt", () => {
 		expect(prompt).toContain("IPython is the agent's long-lived notebook");
 		expect(prompt).toContain("Each `%%bash` cell runs in a throw-away subshell");
 		expect(prompt).toContain("prefer `await bash");
+		expect(prompt).toContain('check = asyncio.create_task(bash("npm run check", timeout=1800))');
 	});
 
 	test("discovers requested models through a bounded authenticated host search", () => {
