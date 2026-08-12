@@ -3,6 +3,7 @@
 ## [Unreleased]
 
 - Fixed URLs not opening on click in fullscreen mode on terminals such as Ghostty; clicking a link in the transcript, dock, or overlays now opens it in the browser.
+- Fixed Ctrl+N in a scoped agents view creating the new agent at the top level instead of under the agent whose children the view shows ([ENG-5106](https://linear.app/primeintellect/issue/ENG-5106/ctrln-in-agents-view-creates-agent-at-wrong-depth)).
 
 ## [0.7.2] - 2026-08-11
 

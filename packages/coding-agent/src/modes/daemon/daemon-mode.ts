@@ -1199,9 +1199,8 @@ export class AgentDaemon {
 		onStateBound?: (state: ActiveSessionState) => void,
 		restoreActiveSessionId?: string,
 	): Promise<ActiveSessionState> {
-		const desiredActiveSessionId =
-			runtime.metadata.kind === "top-level" ? this.restoreActiveSessionId : restoreActiveSessionId;
-		if (runtime.metadata.kind === "top-level" && desiredActiveSessionId) {
+		const desiredActiveSessionId = restoreActiveSessionId ?? this.restoreActiveSessionId;
+		if (!restoreActiveSessionId && desiredActiveSessionId) {
 			this.restoreActiveSessionId = undefined;
 		}
 		const state: ActiveSessionState = {
@@ -1448,6 +1447,22 @@ export class AgentDaemon {
 			sessionLease?.release();
 			releaseOpenReservation();
 			throw error;
+		}
+		// Anchor a scoped agents-view create under its scope root.
+		const requestedMetadata = command.runtimeMetadata;
+		if (
+			!sessionPath &&
+			!command.noSession &&
+			!command.continueRecent &&
+			requestedMetadata?.kind === "subagent" &&
+			requestedMetadata.parentSessionFile &&
+			!requestedMetadata.rehydratedCompleted
+		) {
+			const parentState = this.findSessionBySessionFile(requestedMetadata.parentSessionFile);
+			sessionManager.newSession({
+				parentSession: requestedMetadata.parentSessionFile,
+				...(parentState ? { rlmDepth: parentState.runtime.session.rlmDepth + 1 } : {}),
+			});
 		}
 		const createState = async (): Promise<ActiveSessionState> => {
 			if (runtimeOpenGuard && !(await runtimeOpenGuard())) {
@@ -5596,7 +5611,8 @@ export class AgentDaemon {
 		if (state.clients.size > 0) {
 			return false;
 		}
-		if (state.runtime.metadata.kind === "subagent") {
+		// A user-created scoped agent draft is discardable; kernel children (rlmChildId) are not.
+		if (state.runtime.metadata.kind === "subagent" && state.runtime.metadata.rlmChildId) {
 			return false;
 		}
 		// A running bash or in-flight turn means there is live work to preserve.
