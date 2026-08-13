@@ -2,6 +2,7 @@
 
 ## [Unreleased]
 
+- Added optional `thinking_level` selection to `rlm(...)`, with inherited defaults and fail-closed explicit values ([#1196](https://github.com/PrimeIntellect-ai/prime-agent/pull/1196) by [@ProDrifterDK](https://github.com/ProDrifterDK)).
 - Fixed URLs not opening on click in fullscreen mode on terminals such as Ghostty; clicking a link in the transcript, dock, or overlays now opens it in the browser.
 
 ## [0.7.2] - 2026-08-11
