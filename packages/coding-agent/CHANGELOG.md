@@ -2,6 +2,8 @@
 
 ## [Unreleased]
 
+- Added `kernelExecuteTimeoutSeconds` so a kernel cell can be interrupted instead of stalling the session forever when a command blocks on stdin; `0`, the default, keeps cells unbounded ([#1156](https://github.com/PrimeIntellect-ai/prime-agent/issues/1156)).
+
 - Fixed URLs not opening on click in fullscreen mode on terminals such as Ghostty; clicking a link in the transcript, dock, or overlays now opens it in the browser.
 
 ## [0.7.2] - 2026-08-11
