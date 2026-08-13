@@ -59,40 +59,22 @@ export const HOST_COMM_TARGET = "host.request";
 export type HostRequestPayload = Record<string, unknown>;
 
 /**
- * Per-call authority minted by this dispatcher.  Although its TypeScript shape is
+ * Per-call authority minted by this dispatcher. Although its TypeScript shape is
  * exported for handler implementations, a value is accepted only when this module
- * has registered its object identity for the active request.
+ * has registered its object identity. Revocation is observable via the signal.
  */
 export interface HostRequestContext {
-	readonly requestId: string;
-	readonly generation: number;
 	readonly signal: AbortSignal;
-	isCurrent(): boolean;
 }
 
-const hostRequestHandlerBrand = Symbol("hostRequestHandler");
 const factoryCreatedHostRequestHandlers = new WeakSet<object>();
 const dispatcherCreatedHostRequestContexts = new WeakSet<object>();
 
-/** Context-aware registrations are explicit; implementation arity is not authority. */
-export interface HostRequestHandlerOptions {
-	readonly contextAware: true;
-}
-
-/** The stable marker makes default/rest callbacks unambiguous without Function.length. */
-export const contextAwareHostRequestHandler: HostRequestHandlerOptions = Object.freeze({ contextAware: true });
-
-/** Implementations receive dispatcher-minted context; the marker makes rest/default callbacks unambiguous. */
-export type HostRequestHandlerImplementation = (
+/** Handlers receive dispatcher-minted context; provenance is always checked at dispatch time. */
+export type HostRequestHandler = (
 	payload: HostRequestPayload,
 	context: HostRequestContext,
 ) => Promise<Record<string, unknown>>;
-
-/** Public registration shape; provenance is always checked at dispatch time. */
-export type HostRequestHandler = HostRequestHandlerImplementation;
-
-/** A factory-minted capability. Raw, copied-brand, and fabricated handlers are rejected. */
-type HostRequestHandlerCapability = HostRequestHandler & { readonly [hostRequestHandlerBrand]: true };
 
 function assertGenuineHostRequestContext(context: unknown): asserts context is HostRequestContext {
 	if (typeof context !== "object" || context === null || !dispatcherCreatedHostRequestContexts.has(context)) {
@@ -100,57 +82,31 @@ function assertGenuineHostRequestContext(context: unknown): asserts context is H
 	}
 }
 
-function mintHostRequestContext(
-	requestId: string,
-	generation: number,
-	controller: AbortController,
-): HostRequestContext {
-	let current = true;
-	const context: HostRequestContext = Object.freeze({
-		requestId,
-		generation,
-		signal: controller.signal,
-		isCurrent: () => current && !controller.signal.aborted,
-	});
+function mintHostRequestContext(controller: AbortController): HostRequestContext {
+	const context: HostRequestContext = Object.freeze({ signal: controller.signal });
 	dispatcherCreatedHostRequestContexts.add(context);
-	controller.signal.addEventListener(
-		"abort",
-		() => {
-			current = false;
-			dispatcherCreatedHostRequestContexts.delete(context);
-		},
-		{ once: true },
-	);
 	return context;
 }
 
 /**
- * Factory registration deliberately requires an explicit capability marker. This
- * accepts binary, rest, and default-parameter implementations without treating
- * Function.length as a security boundary. A missing marker rejects a unary
- * JavaScript registration before it can execute.
+ * Mint a host-request capability. Only factory-minted handlers are dispatched,
+ * and every call is gated on a dispatcher-minted context.
  */
 export function createHostRequestHandler<
 	T extends (payload: HostRequestPayload, context: HostRequestContext) => Promise<Record<string, unknown>>,
->(implementation: T, options: HostRequestHandlerOptions): HostRequestHandlerCapability {
-	if (options?.contextAware !== true) {
-		throw new Error("host request handlers require the context-aware marker");
-	}
+>(implementation: T): HostRequestHandler {
 	const handler = async (payload: HostRequestPayload, context: HostRequestContext) => {
 		assertGenuineHostRequestContext(context);
+		if (context.signal.aborted) throw new Error("host request authority was revoked");
 		return implementation(payload, context);
 	};
 	factoryCreatedHostRequestHandlers.add(handler);
-	return Object.defineProperty(handler, hostRequestHandlerBrand, { value: true }) as HostRequestHandlerCapability;
+	return handler;
 }
 
-/** Reject copied-symbol and raw-function forgeries before they observe payload data. */
-export function assertHostRequestHandler(value: unknown): asserts value is HostRequestHandlerCapability {
-	if (
-		typeof value !== "function" ||
-		(value as Partial<HostRequestHandlerCapability>)[hostRequestHandlerBrand] !== true ||
-		!factoryCreatedHostRequestHandlers.has(value)
-	) {
+/** Reject raw-function forgeries before they observe payload data. */
+export function assertHostRequestHandler(value: unknown): asserts value is HostRequestHandler {
+	if (typeof value !== "function" || !factoryCreatedHostRequestHandlers.has(value)) {
 		throw new Error("host request handler is not a dispatcher-created capability");
 	}
 }
@@ -642,7 +598,6 @@ export class KernelManager {
 	private terminalRevision = 0;
 	/** Once terminal, this manager can never reopen host-request admission. */
 	private terminal = false;
-	private hostRequestGeneration = 0;
 	private state: "idle" | "starting" | "running" | "shutdown" = "idle";
 	/** Memoized so concurrent callers all await the same in-flight startup. */
 	private startPromise?: Promise<void>;
@@ -1365,7 +1320,7 @@ export class KernelManager {
 		this.handledHostRequestCommIds.add(commId);
 		const controller = new AbortController();
 		this.activeHostRequestControllers.set(commId, controller);
-		const context = mintHostRequestContext(uuid(), ++this.hostRequestGeneration, controller);
+		const context = mintHostRequestContext(controller);
 		const task = (async () => {
 			let result: Record<string, unknown>;
 			try {

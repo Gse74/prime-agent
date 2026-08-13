@@ -169,12 +169,7 @@ import {
 	validateGoalBudget,
 	validateGoalObjective,
 } from "./goals.js";
-import {
-	contextAwareHostRequestHandler,
-	createHostRequestHandler,
-	type HostRequestHandlers,
-	type KernelSentAgentMessage,
-} from "./kernel/index.js";
+import { createHostRequestHandler, type HostRequestHandlers, type KernelSentAgentMessage } from "./kernel/index.js";
 import { type RestoreResult, snapshotPathIn } from "./kernel/state-snapshot.js";
 import type { McpManager } from "./mcp/mcp-manager.js";
 import {
@@ -233,6 +228,9 @@ import {
 	type RlmFindModelsResult,
 	type RlmListSubagentsResult,
 	type RlmSpawnHandle,
+	type RlmSubagentDeletionAuthority,
+	type RlmSubagentDeletionDurability,
+	RlmSubagentHostDeletionError,
 	type RlmSubagentRegistryEntry,
 	type RlmSubagentRuntime,
 	type SubagentRuntimeHost,
@@ -1231,10 +1229,22 @@ export class AgentSession {
 	// Failed explicit deletes stay hidden from listings but retain their original
 	// selector so a later delete can retry cleanup without orphaning the runtime.
 	private _rlmChildCleanupFailures = new Map<string, RlmSubagentRegistryEntry>();
+	// A cancelled spawn whose durable deletion could not be proven has no public
+	// lifecycle status. Keep its private cleanup lease through finalization until a
+	// host later proves absence or a durable tombstone.
+	private _rlmChildDeletionQuarantines = new Map<string, RlmSubagentRegistryEntry>();
+	/**
+	 * One deletion transaction per child id. A transaction owns a monotonically
+	 * increasing generation and the exact registry entry/lease it was minted
+	 * for; neither a stale waiter nor a reused child id can commit with it.
+	 */
+	private _rlmChildDeletionGeneration = 0;
 	private _deletingRlmChildren = new Map<
 		string,
 		{
 			subagent: RlmSubagentRegistryEntry;
+			generation: number;
+			lease?: RlmSubagentRegistryEntry;
 			promise: Promise<RlmDeleteSubagentResult>;
 		}
 	>();
@@ -7276,6 +7286,19 @@ export class AgentSession {
 			(childId) => !this._activeRlmChildRuns.get(childId)?.detachedDeletion,
 		);
 		await Promise.allSettled(childIds.map((childId) => this.deleteRlmSubagent(childId)));
+		// Quarantine reconciliation shares the same per-child coordinator as an
+		// explicit retry. A reaper is a waiter/promotion candidate, never a
+		// second durable writer racing the user request.
+		await Promise.allSettled(
+			[...this._rlmChildDeletionQuarantines.entries()].map(([childId, lease]) =>
+				this._coordinateRlmSubagentDeletion(lease, undefined, lease, async (authority) => {
+					if (!(await this._resolveRlmChildDeletionQuarantine(childId, authority))) {
+						throw new Error("RLM subagent deletion durability is still unknown");
+					}
+					return { subagent: lease };
+				}),
+			),
+		);
 	}
 
 	/**
@@ -8785,42 +8808,38 @@ export class AgentSession {
 	/** Typed handlers for host requests arriving from the IPython kernel comm bridge. */
 	private _createKernelHostHandlers(): HostRequestHandlers {
 		const handlers: HostRequestHandlers = {
-			"rlm.run": createRlmRunHostHandler(async ({ prompt, kwargs, cellSourceCode, signal, isCurrent }) => ({
-				...(await this.runRlmChild(prompt, kwargs, cellSourceCode, { signal, isCurrent })),
+			"rlm.run": createRlmRunHostHandler(async ({ prompt, kwargs, cellSourceCode, signal }) => ({
+				...(await this.runRlmChild(prompt, kwargs, cellSourceCode, { signal })),
 			})),
 			"rlm.find_models": createRlmFindModelsHostHandler((query, limit) => this.findRlmModels(query, limit)),
 			"rlm.list_subagents": createRlmListSubagentsHostHandler(() => this.listRlmSubagents()),
-			"rlm.delete_subagent": createRlmDeleteSubagentHostHandler((target) => this.deleteRlmSubagent(target)),
-			"model.info": createHostRequestHandler(
-				async (_payload, _context) => ({
-					id: this.model?.id ?? null,
-					provider: this.model?.provider ?? null,
-					input: this.model?.input ?? [],
-				}),
-				contextAwareHostRequestHandler,
+			"rlm.delete_subagent": createRlmDeleteSubagentHostHandler((target, signal) =>
+				this.deleteRlmSubagent(target, signal),
 			),
+			"model.info": createHostRequestHandler(async (_payload, _context) => ({
+				id: this.model?.id ?? null,
+				provider: this.model?.provider ?? null,
+				input: this.model?.input ?? [],
+			})),
 		};
 		if (this._includeGoals) {
 			for (const type of ["goal.get", "goal.create", "goal.complete"]) {
-				handlers[type] = createHostRequestHandler(
-					async (payload, _context) => this.handleGoalHostRequest(type, payload),
-					contextAwareHostRequestHandler,
+				handlers[type] = createHostRequestHandler(async (payload, _context) =>
+					this.handleGoalHostRequest(type, payload),
 				);
 			}
 		}
 		if (this._includeCompactSkill) {
 			for (const type of ["compact.run", "compact.status"]) {
-				handlers[type] = createHostRequestHandler(
-					async (payload, _context) => this.handleCompactHostRequest(type, payload),
-					contextAwareHostRequestHandler,
+				handlers[type] = createHostRequestHandler(async (payload, _context) =>
+					this.handleCompactHostRequest(type, payload),
 				);
 			}
 		}
 		if (this._autoRefineAllowedForSession()) {
 			for (const type of ["refine.run", "refine.status"]) {
-				handlers[type] = createHostRequestHandler(
-					async (payload, _context) => this.handleRefineHostRequest(type, payload),
-					contextAwareHostRequestHandler,
+				handlers[type] = createHostRequestHandler(async (payload, _context) =>
+					this.handleRefineHostRequest(type, payload),
 				);
 			}
 		}
@@ -8831,9 +8850,8 @@ export class AgentSession {
 				"rlm_heartbeat.update",
 				"rlm_heartbeat.delete",
 			]) {
-				handlers[type] = createHostRequestHandler(
-					async (payload, _context) => this.handleRlmHeartbeatHostRequest(type, payload),
-					contextAwareHostRequestHandler,
+				handlers[type] = createHostRequestHandler(async (payload, _context) =>
+					this.handleRlmHeartbeatHostRequest(type, payload),
 				);
 			}
 		}
@@ -9232,6 +9250,9 @@ export class AgentSession {
 				rlm_child_id: run.id,
 				active_session_id: daemonChild?.activeSessionId ?? null,
 				session_id: daemonChild?.sessionId ?? run.session?.sessionId ?? null,
+				...((daemonChild?.sessionPath ?? run.session?.sessionFile)
+					? { session_file: daemonChild?.sessionPath ?? run.session?.sessionFile }
+					: {}),
 				session_name: daemonChild?.sessionName ?? run.session?.sessionName ?? run.sessionName,
 				session_dir: run.sessionDir,
 				status: run.status === "done" ? "completed" : run.status === "error" ? "error" : "running",
@@ -9242,7 +9263,8 @@ export class AgentSession {
 			if (
 				this._deletingRlmChildren.has(childId) ||
 				recorded.has(childId) ||
-				this._rlmChildCleanupFailures.has(childId)
+				this._rlmChildCleanupFailures.has(childId) ||
+				this._rlmChildDeletionQuarantines.has(childId)
 			) {
 				continue;
 			}
@@ -9255,6 +9277,9 @@ export class AgentSession {
 				rlm_child_id: childId,
 				active_session_id: daemonChild?.activeSessionId ?? null,
 				session_id: daemonChild?.sessionId ?? childSession.sessionId,
+				...((daemonChild?.sessionPath ?? childSession.sessionFile)
+					? { session_file: daemonChild?.sessionPath ?? childSession.sessionFile }
+					: {}),
 				session_name:
 					daemonChild?.sessionName ?? childSession.sessionName ?? createDefaultRlmSubagentSessionName("", childId),
 				session_dir: sessionDir,
@@ -9268,6 +9293,7 @@ export class AgentSession {
 				this._deletingRlmChildren.has(childId) ||
 				this._deletedRlmChildIds.has(childId) ||
 				this._rlmChildCleanupFailures.has(childId) ||
+				this._rlmChildDeletionQuarantines.has(childId) ||
 				!daemonChild.sessionDir
 			) {
 				continue;
@@ -9276,6 +9302,7 @@ export class AgentSession {
 				rlm_child_id: childId,
 				active_session_id: daemonChild.activeSessionId,
 				session_id: daemonChild.sessionId,
+				...(daemonChild.sessionPath ? { session_file: daemonChild.sessionPath } : {}),
 				session_name: daemonChild.sessionName ?? createDefaultRlmSubagentSessionName("", childId),
 				session_dir: daemonChild.sessionDir,
 				status: daemonChild.rlmChildRegistryStatus === "completed" ? "completed" : "error",
@@ -9338,17 +9365,22 @@ export class AgentSession {
 		if (isRunning()) {
 			return "running";
 		}
-		const result = await this._trackRlmSubagentDeletion(subagent, () => {
+		const result = await this._coordinateRlmSubagentDeletion(subagent, undefined, undefined, (authority) => {
 			if (isRunning()) {
 				return Promise.resolve({ subagent, outcome: "skipped_running" });
 			}
-			return this._deleteResolvedRlmSubagent(subagent);
+			return this._deleteResolvedRlmSubagent(subagent, authority);
 		});
 		return result.outcome === "skipped_running" ? "running" : "deleted";
 	}
 
 	/** Delete a running, retained, or passive direct child selected from this parent session's registry. */
-	async deleteRlmSubagent(target: string): Promise<RlmDeleteSubagentResult> {
+	async deleteRlmSubagent(target: string, signal?: AbortSignal): Promise<RlmDeleteSubagentResult> {
+		// Re-checked before each mutating delete so a revocation mid-resolution never mutates.
+		const assertDeleteAuthority = () => {
+			if (signal?.aborted) throw new Error("host request authority was revoked");
+		};
+		assertDeleteAuthority();
 		const inFlight = [...this._deletingRlmChildren.values()].filter(({ subagent }) =>
 			this._rlmSubagentMatchesTarget(subagent, target),
 		);
@@ -9371,11 +9403,37 @@ export class AgentSession {
 			throw new Error(`RLM subagent selector "${target}" is ambiguous in the current parent session`);
 		}
 		if (inFlight[0]) {
-			return inFlight[0].promise;
+			// Join through the coordinator rather than returning the bare owner
+			// promise: if an aborted owner fails before commit, this live waiter can
+			// promote a fresh generation after it drains.
+			const joined = inFlight[0];
+			return this._coordinateRlmSubagentDeletion(joined.subagent, signal, joined.lease, (authority) => {
+				if (joined.lease) {
+					return this._resolveRlmChildDeletionQuarantine(joined.subagent.rlm_child_id, authority).then(
+						(resolved) => {
+							if (!resolved) throw new Error("RLM subagent deletion durability is still unknown");
+							return { subagent: joined.subagent };
+						},
+					);
+				}
+				return this._deleteResolvedRlmSubagent(joined.subagent, authority);
+			});
+		}
+		// Quarantine is deliberately absent from public list/roster/hydration, but
+		// the caller holding the exact opaque child id may explicitly retry its
+		// durability check. Names and session ids cannot address private leases.
+		const quarantined = this._rlmChildDeletionQuarantines.get(target);
+		if (quarantined) {
+			return this._coordinateRlmSubagentDeletion(quarantined, signal, quarantined, async (authority) => {
+				if (!(await this._resolveRlmChildDeletionQuarantine(target, authority))) {
+					throw new Error("RLM subagent deletion durability is still unknown");
+				}
+				return { subagent: quarantined };
+			});
 		}
 		if (localMatches[0]) {
 			const subagent = localMatches[0];
-			return this._trackRlmSubagentDeletion(subagent, async () => {
+			return this._coordinateRlmSubagentDeletion(subagent, signal, undefined, async (authority) => {
 				const listedAgents = await this._agentMessageController?.listAgents();
 				const listedSubagents = this._buildRlmSubagentList(listedAgents).subagents;
 				const passiveMatches = listedSubagents.filter(
@@ -9394,10 +9452,12 @@ export class AgentSession {
 							...subagent,
 							active_session_id: daemonChild.activeSessionId,
 							session_id: daemonChild.sessionId,
+							...(daemonChild.sessionPath ? { session_file: daemonChild.sessionPath } : {}),
 							session_name: daemonChild.sessionName ?? subagent.session_name,
 						}
 					: subagent;
-				return this._deleteResolvedRlmSubagent(resolvedSubagent);
+				authority.assertCurrent();
+				return this._deleteResolvedRlmSubagent(resolvedSubagent, authority);
 			});
 		}
 
@@ -9410,34 +9470,183 @@ export class AgentSession {
 			throw new Error(`RLM subagent selector "${target}" is ambiguous in the current parent session`);
 		}
 		const subagent = directMatches[0] ?? (await this._resolveDirectRlmSubagent(target));
-		return this._trackRlmSubagentDeletion(subagent, () => this._deleteResolvedRlmSubagent(subagent));
-	}
-
-	private async _trackRlmSubagentDeletion(
-		subagent: RlmSubagentRegistryEntry,
-		startDeletion: () => Promise<RlmDeleteSubagentResult>,
-	): Promise<RlmDeleteSubagentResult> {
-		const existing = this._deletingRlmChildren.get(subagent.rlm_child_id);
-		if (existing) return existing.promise;
-		const deletion = Promise.resolve().then(startDeletion);
-		this._deletingRlmChildren.set(subagent.rlm_child_id, {
-			subagent,
-			promise: deletion,
+		return this._coordinateRlmSubagentDeletion(subagent, signal, undefined, (authority) => {
+			authority.assertCurrent();
+			return this._deleteResolvedRlmSubagent(subagent, authority);
 		});
-		try {
-			return await deletion;
-		} finally {
-			if (this._deletingRlmChildren.get(subagent.rlm_child_id)?.promise === deletion) {
-				this._deletingRlmChildren.delete(subagent.rlm_child_id);
+	}
+
+	/** Await a shared durable attempt without transferring the caller's abort authority. */
+	private async _awaitRlmDeletionWithAuthority<T>(promise: Promise<T>, signal?: AbortSignal): Promise<T> {
+		if (!signal) return promise;
+		if (signal.aborted) throw new Error("host request authority was revoked");
+		return await new Promise<T>((resolve, reject) => {
+			const abort = () => reject(new Error("host request authority was revoked"));
+			signal.addEventListener("abort", abort, { once: true });
+			void promise.then(resolve, reject).finally(() => signal.removeEventListener("abort", abort));
+		});
+	}
+
+	/**
+	 * The sole deletion transaction coordinator. It serializes explicit retries
+	 * and compaction reapers by child id, then fences the owner with both a
+	 * monotonic generation and the exact child incarnation/lease. An owner that
+	 * loses request authority before commit leaves no mutation; a live waiter
+	 * retries as the next generation rather than inheriting stale authority.
+	 */
+	private async _coordinateRlmSubagentDeletion(
+		subagent: RlmSubagentRegistryEntry,
+		signal: AbortSignal | undefined,
+		lease: RlmSubagentRegistryEntry | undefined,
+		startDeletion: (authority: RlmSubagentDeletionAuthority) => Promise<RlmDeleteSubagentResult>,
+	): Promise<RlmDeleteSubagentResult> {
+		for (;;) {
+			if (signal?.aborted) throw new Error("host request authority was revoked");
+			const existing = this._deletingRlmChildren.get(subagent.rlm_child_id);
+			if (existing) {
+				// Same id is not enough: an id reuse must never join an older lease.
+				if (
+					existing.subagent.session_dir !== subagent.session_dir ||
+					existing.subagent.session_id !== subagent.session_id ||
+					existing.lease !== lease
+				) {
+					throw new Error("RLM subagent deletion lease changed");
+				}
+				try {
+					const result = await this._awaitRlmDeletionWithAuthority(existing.promise, signal);
+					if (signal?.aborted) throw new Error("host request authority was revoked");
+					return result;
+				} catch (error) {
+					// A request-scoped owner may have been revoked before its append
+					// boundary. A still-live explicit caller or reaper promotes itself
+					// after that owner drains, with a fresh never-reused generation.
+					if (
+						signal?.aborted ||
+						!(error instanceof Error) ||
+						error.message !== "host request authority was revoked"
+					) {
+						throw error;
+					}
+					await Promise.resolve();
+					continue;
+				}
 			}
+			const generation = ++this._rlmChildDeletionGeneration;
+			let authority!: RlmSubagentDeletionAuthority;
+			const deletion = Promise.resolve().then(() => startDeletion(authority));
+			authority = {
+				childId: subagent.rlm_child_id,
+				sessionDir: subagent.session_dir,
+				...(subagent.session_file ? { sessionFile: subagent.session_file } : {}),
+				...(subagent.session_id ? { sessionId: subagent.session_id } : {}),
+				generation,
+				assertCurrent: () => {
+					if (signal?.aborted) throw new Error("host request authority was revoked");
+					const current = this._deletingRlmChildren.get(subagent.rlm_child_id);
+					if (
+						!current ||
+						current.generation !== generation ||
+						current.subagent !== subagent ||
+						current.lease !== lease ||
+						(lease && this._rlmChildDeletionQuarantines.get(subagent.rlm_child_id) !== lease)
+					) {
+						throw new Error("host request authority was revoked");
+					}
+				},
+			};
+			this._deletingRlmChildren.set(subagent.rlm_child_id, { subagent, generation, lease, promise: deletion });
+			// A request-scoped waiter may abort while the shared commit owner keeps
+			// running. Only the owner's settlement may release the single-flight
+			// slot; otherwise a later retry could append concurrently.
+			void deletion.then(
+				() => {
+					if (this._deletingRlmChildren.get(subagent.rlm_child_id)?.generation === generation) {
+						this._deletingRlmChildren.delete(subagent.rlm_child_id);
+					}
+				},
+				() => {
+					if (this._deletingRlmChildren.get(subagent.rlm_child_id)?.generation === generation) {
+						this._deletingRlmChildren.delete(subagent.rlm_child_id);
+					}
+				},
+			);
+			const result = await this._awaitRlmDeletionWithAuthority(deletion, signal);
+			if (signal?.aborted) throw new Error("host request authority was revoked");
+			return result;
 		}
 	}
 
-	private _deleteRlmSubagentSession(childId: string, session?: AgentSession): Promise<void> {
-		if (this._subagentRuntimeHost) {
-			return this._subagentRuntimeHost.deleteRlmSubagentRuntime(childId, session);
+	/**
+	 * Reconcile a private cancelled-spawn cleanup lease. `false` deliberately
+	 * means that durability is still unknown, never that deletion succeeded.
+	 */
+	private async _resolveRlmChildDeletionQuarantine(
+		childId: string,
+		authority?: RlmSubagentDeletionAuthority,
+	): Promise<boolean> {
+		const lease = this._rlmChildDeletionQuarantines.get(childId);
+		if (!lease || this._disposed || this._disposing) return false;
+		authority?.assertCurrent();
+		const durability = await this._subagentRuntimeHost?.resolveRlmSubagentDeletion?.(
+			childId,
+			authority ?? {
+				childId,
+				sessionDir: lease.session_dir,
+				...(lease.session_file ? { sessionFile: lease.session_file } : {}),
+				...(lease.session_id ? { sessionId: lease.session_id } : {}),
+				generation: 0,
+				assertCurrent: () => {},
+			},
+		);
+		if (durability !== "absent" && durability !== "tombstoned") return false;
+		// The host await is a revocation boundary. Do not mutate the artifact or
+		// private deletion bookkeeping after its caller has lost authority.
+		authority?.assertCurrent();
+		// A retry/reaper can yield while the host reads. It may only discharge the
+		// exact lease it resolved, never a newer lease reusing this child id.
+		if (this._rlmChildDeletionQuarantines.get(childId) !== lease) return false;
+		const retained = this._rlmChildSessions.get(childId);
+		if (retained) {
+			// A precommit release failure left the host runtime live. Durability alone
+			// cannot discharge that lease: retry the typed host deletion so the exact
+			// resident incarnation is closed before local tracking is cleared.
+			await this._deleteRlmSubagentSession(childId, retained, authority);
+			authority?.assertCurrent();
+			if (this._rlmChildDeletionQuarantines.get(childId) !== lease) return false;
+			if (this._rlmChildSessions.get(childId) !== retained) return false;
+			this._removeRlmSubagentTracking(childId);
 		}
-		return session?.disposeAsync() ?? Promise.resolve();
+		if (durability === "absent") {
+			// This is the sole path which removes the exact quarantined directory.
+			rmSync(lease.session_dir, { recursive: true, force: true });
+		}
+		// A durable tombstone owns the retained artifact; absence proves this exact
+		// directory is removable. Either conclusion discharges the private lease.
+		this._rlmChildDeletionQuarantines.delete(childId);
+		this._deletedRlmChildIds.add(childId);
+		return true;
+	}
+
+	private _deleteRlmSubagentSession(
+		childId: string,
+		session?: AgentSession,
+		authority?: RlmSubagentDeletionAuthority,
+	): Promise<import("./rlm-runtime.js").RlmSubagentHostDeletionResult> {
+		if (this._subagentRuntimeHost) {
+			const deletion = authority
+				? this._subagentRuntimeHost.deleteRlmSubagentRuntime(childId, session, authority)
+				: this._subagentRuntimeHost.deleteRlmSubagentRuntime(childId, session);
+			return deletion.then((result) => result ?? { deletionDurability: "absent" });
+		}
+		return (session?.disposeAsync() ?? Promise.resolve()).then(() => ({ deletionDurability: "absent" }));
+	}
+
+	private _isPrecommitRlmSubagentDeletionFailure(error: unknown): boolean {
+		return error instanceof RlmSubagentHostDeletionError && error.phase === "precommit";
+	}
+
+	private _isTombstonedRlmSubagentDeletionFailure(error: unknown): boolean {
+		return error instanceof RlmSubagentHostDeletionError && error.phase === "tombstoned";
 	}
 
 	private _removeRlmSubagentTracking(childId: string, run?: RlmChildRun): void {
@@ -9446,6 +9655,8 @@ export class AgentSession {
 		this._rlmChildUnsubscribes.delete(childId);
 		this._rlmChildSessions.delete(childId);
 		this._rlmChildCleanupFailures.delete(childId);
+		// Do not clear an unknown-deletion lease here: finalization is precisely the
+		// boundary it must survive.
 		if (!run || this._activeRlmChildRuns.get(childId) === run) {
 			this._activeRlmChildRuns.delete(childId);
 		}
@@ -9472,63 +9683,84 @@ export class AgentSession {
 		});
 	}
 
-	private async _deleteResolvedRlmSubagent(subagent: RlmSubagentRegistryEntry): Promise<RlmDeleteSubagentResult> {
+	private async _deleteResolvedRlmSubagent(
+		subagent: RlmSubagentRegistryEntry,
+		authority?: RlmSubagentDeletionAuthority,
+	): Promise<RlmDeleteSubagentResult> {
+		// Nothing local is a durable commit. The host must assert the same token
+		// immediately before any durable/inline teardown; local publication only
+		// follows that successful boundary.
+		authority?.assertCurrent();
 		const childId = subagent.rlm_child_id;
 		const run = this._activeRlmChildRuns.get(childId);
 		if (run) {
-			if (!this._cancelRlmChildRun(run, "Deleted by parent orchestrator")) {
-				this._emitRlmSubagentRemoval(subagent);
-			}
 			const liveSession = run.session;
 			if (run.status === "error" && !liveSession && run.settled) {
+				authority?.assertCurrent();
+				this._emitRlmSubagentRemoval(subagent);
 				this._deletedRlmChildIds.add(childId);
 				this._removeRlmSubagentTracking(childId, run);
 				return { subagent };
 			}
 			if (liveSession) {
+				authority?.assertCurrent();
 				try {
-					await this._deleteRlmSubagentSession(childId, liveSession);
+					await this._deleteRlmSubagentSession(childId, liveSession, authority);
 				} catch (error) {
 					if (this._disposed || this._disposing) {
 						this._removeRlmSubagentTracking(childId, run);
 						void liveSession.disposeAsync().catch(() => undefined);
 						throw error;
 					}
-					this._rlmChildSessions.set(childId, liveSession);
-					this._rlmChildCleanupFailures.set(childId, subagent);
-					if (run.unsubscribe) this._rlmChildUnsubscribes.set(childId, run.unsubscribe);
-					this._activeRlmChildRuns.delete(childId);
-					run.abort = noopRlmChildAbort;
-					run.unsubscribe = undefined;
-					run.session = undefined;
+					// Only a typed post-append close failure may hide a child and retain
+					// retry state. A precommit authority revocation leaves every local
+					// map and list projection live for a fresh owner generation.
+					if (this._isTombstonedRlmSubagentDeletionFailure(error)) {
+						this._rlmChildSessions.set(childId, liveSession);
+						this._rlmChildCleanupFailures.set(childId, subagent);
+						if (run.unsubscribe) this._rlmChildUnsubscribes.set(childId, run.unsubscribe);
+						this._activeRlmChildRuns.delete(childId);
+						this._cancelRlmChildRun(run, "Deleted by parent orchestrator");
+						run.abort = noopRlmChildAbort;
+						run.unsubscribe = undefined;
+						run.session = undefined;
+					}
 					throw error;
+				}
+				// The successful host call is the deletion boundary. Do not let a
+				// late reply abort undo a committed deletion.
+				if (!this._cancelRlmChildRun(run, "Deleted by parent orchestrator")) {
+					this._emitRlmSubagentRemoval(subagent);
 				}
 				this._deletedRlmChildIds.add(childId);
 				this._removeRlmSubagentTracking(childId, run);
 				return { subagent };
 			}
-
-			// Startup can be blocked in a host before it has a session to close. Admit
-			// deletion immediately, but retain the cancelled run as a hidden tombstone
-			// until startup settles so selectors cannot be reused underneath it.
+			// Startup has no session/host destruction boundary yet, so this mutation
+			// itself needs the request token immediately beforehand.
+			authority?.assertCurrent();
+			if (!this._cancelRlmChildRun(run, "Deleted by parent orchestrator")) {
+				this._emitRlmSubagentRemoval(subagent);
+			}
 			run.detachedDeletion = subagent;
 			this._deletedRlmChildIds.add(childId);
 			return { subagent };
 		}
 
-		this._emitRlmSubagentRemoval(subagent);
 		const retained = this._rlmChildSessions.get(childId);
+		authority?.assertCurrent();
 		try {
-			await this._deleteRlmSubagentSession(childId, retained);
+			await this._deleteRlmSubagentSession(childId, retained, authority);
 		} catch (error) {
 			if (this._disposed || this._disposing) {
 				this._removeRlmSubagentTracking(childId);
 				void retained?.disposeAsync().catch(() => undefined);
-			} else {
+			} else if (this._isTombstonedRlmSubagentDeletionFailure(error)) {
 				this._rlmChildCleanupFailures.set(childId, subagent);
 			}
 			throw error;
 		}
+		this._emitRlmSubagentRemoval(subagent);
 		this._deletedRlmChildIds.add(childId);
 		this._removeRlmSubagentTracking(childId);
 		return { subagent };
@@ -9726,10 +9958,10 @@ export class AgentSession {
 		prompt: string,
 		kwargs: Record<string, unknown> = {},
 		spawnCode?: string,
-		requestAuthority?: { signal: AbortSignal; isCurrent(): boolean },
+		requestAuthority?: { signal: AbortSignal },
 	): Promise<RlmSpawnHandle> {
 		const assertRequestCurrent = () => {
-			if (requestAuthority && (requestAuthority.signal.aborted || !requestAuthority.isCurrent())) {
+			if (requestAuthority?.signal.aborted) {
 				throw new Error("host request authority was revoked");
 			}
 		};
@@ -9796,6 +10028,23 @@ export class AgentSession {
 			if (run.status === "cancelled") throw new Error(run.error ?? "RLM child cancelled");
 		};
 		this._activeRlmChildRuns.set(run.id, run);
+		// Revocation must be armed before the first queued update reaches subscribers:
+		// a subscriber can revoke the request authority as its reaction to that very
+		// update, and an abort listener attached afterwards would never fire.
+		let admissionCommitted = false;
+		const revokeAdmission = () => {
+			if (!admissionCommitted) this._cancelRlmChildRun(run, "host request authority was revoked");
+		};
+		if (requestAuthority) requestAuthority.signal.addEventListener("abort", revokeAdmission, { once: true });
+		try {
+			assertRequestCurrent();
+		} catch (error) {
+			if (requestAuthority) requestAuthority.signal.removeEventListener("abort", revokeAdmission);
+			this._cancelRlmChildRun(run, "host request authority was revoked");
+			this._activeRlmChildRuns.delete(run.id);
+			rmSync(childSessionDir, { recursive: true, force: true });
+			throw error;
+		}
 		const emitChildUpdate = () => {
 			const childModel = childSession?.model ?? modelSelection.model;
 			this._emit({
@@ -9865,15 +10114,16 @@ export class AgentSession {
 		// Runtime startup and the task run are deliberately detached. The public
 		// spawn resolves at admission, while this task owns live tracking, usage,
 		// retention, cancellation, and late-startup cleanup.
-		let admissionCommitted = false;
-		const revokeAdmission = () => {
-			if (!admissionCommitted) this._cancelRlmChildRun(run, "host request authority was revoked");
-		};
-		if (requestAuthority) requestAuthority.signal.addEventListener("abort", revokeAdmission, { once: true });
-		assertRequestCurrent();
 		void (async () => {
 			let childRuntime: RlmSubagentRuntime | undefined;
+			let runtimeCreationAttempted = false;
+			// A release hook is not itself proof that a cancelled, never-admitted
+			// child is durably unreachable. Preserve uncertainty rather than deleting
+			// an artifact whose durable owner cannot be proven.
+			const deletionState: { durability: RlmSubagentDeletionDurability } = { durability: "unknown" };
 			try {
+				throwIfCancelled();
+				runtimeCreationAttempted = true;
 				childRuntime = await this._createRlmSubagentRuntime(subagentOptions);
 				const child = childRuntime.session;
 				if (run.status === "cancelled") throw new Error(run.error ?? "RLM child cancelled");
@@ -9988,13 +10238,42 @@ export class AgentSession {
 					);
 				}
 				if (!this.registerRlmChildSession(run.id, child)) {
-					if (childRuntime && this._subagentRuntimeHost?.releaseRlmSubagentRuntime) {
-						await this._subagentRuntimeHost
-							.releaseRlmSubagentRuntime(childRuntime, subagentOptions, "error")
-							.catch(() => void child.disposeAsync().catch(() => undefined));
-					} else {
-						await child.disposeAsync().catch(() => undefined);
-					}
+					// Completion may race a delete-before-publication owner. The finishing
+					// runtime must join that exact lease, never create a second host close.
+					const inFlight = this._deletingRlmChildren.get(run.id);
+					const completionSubagent =
+						inFlight?.subagent ??
+						({
+							rlm_child_id: run.id,
+							active_session_id: null,
+							session_id: child.sessionId,
+							session_name: child.sessionName ?? sessionName,
+							session_dir: childSessionDir,
+							status: "completed",
+						} satisfies RlmSubagentRegistryEntry);
+					await this._coordinateRlmSubagentDeletion(
+						completionSubagent,
+						undefined,
+						inFlight?.lease,
+						async (authority) => {
+							// A completed explicit deletion can outlive retention. Joining it is
+							// sufficient; never append or close the same incarnation twice.
+							if (this._deletedRlmChildIds.has(run.id)) return { subagent: completionSubagent };
+							if (childRuntime && this._subagentRuntimeHost?.releaseRlmSubagentRuntime) {
+								const outcome = await this._subagentRuntimeHost.releaseRlmSubagentRuntime(
+									childRuntime,
+									subagentOptions,
+									"error",
+									authority,
+								);
+								deletionState.durability = outcome?.deletionDurability ?? "unknown";
+							} else {
+								await this._deleteResolvedRlmSubagent(completionSubagent, authority);
+								deletionState.durability = "absent";
+							}
+							return { subagent: completionSubagent };
+						},
+					).catch(() => undefined);
 				}
 			} catch (error) {
 				const runError = error instanceof Error ? error : new Error(String(error));
@@ -10006,7 +10285,9 @@ export class AgentSession {
 				durationMs = Date.now() - startedAt;
 				activity = undefined;
 				emitChildUpdate();
-				if (!run.detachedDeletion) {
+				// A never-admitted spawn already surfaced this outcome to its caller as the
+				// admission exception; a parent notice would duplicate it into the transcript.
+				if (admissionCommitted && !run.detachedDeletion) {
 					if (run.status === "error") {
 						await deliverTerminalMessageToParent(
 							createRlmChildFailureMessage({
@@ -10026,45 +10307,132 @@ export class AgentSession {
 						);
 					}
 				}
-				if (!run.detachedDeletion && childSession && this._subagentRuntimeHost?.releaseRlmSubagentRuntime) {
+				if (!run.detachedDeletion && childSession) {
+					const finalizerSession = childSession;
+					// Error/cancellation finalizers share the exact deletion owner with
+					// explicit deletion and the compaction reaper.
+					const inFlight = this._deletingRlmChildren.get(run.id);
+					const finalizerSubagent =
+						inFlight?.subagent ??
+						({
+							rlm_child_id: run.id,
+							active_session_id: null,
+							session_id: childSession.sessionId,
+							...(childSession.sessionFile ? { session_file: childSession.sessionFile } : {}),
+							session_name: childSession.sessionName ?? sessionName,
+							session_dir: childSessionDir,
+							status: "error",
+						} satisfies RlmSubagentRegistryEntry);
 					try {
-						await this._subagentRuntimeHost.releaseRlmSubagentRuntime(
-							childRuntime ?? { session: childSession },
-							subagentOptions,
-							run.status === "cancelled" ? "cancelled" : "error",
+						await this._coordinateRlmSubagentDeletion(
+							finalizerSubagent,
+							undefined,
+							inFlight?.lease,
+							async (authority) => {
+								if (this._deletedRlmChildIds.has(run.id)) return { subagent: finalizerSubagent };
+								if (this._subagentRuntimeHost?.releaseRlmSubagentRuntime) {
+									try {
+										const outcome = await this._subagentRuntimeHost.releaseRlmSubagentRuntime(
+											childRuntime ?? { session: finalizerSession },
+											subagentOptions,
+											run.status === "cancelled" ? "cancelled" : "error",
+											authority,
+										);
+										deletionState.durability = outcome?.deletionDurability ?? "unknown";
+									} catch (releaseError) {
+										if (!this._disposed && !this._disposing) {
+											if (this._isTombstonedRlmSubagentDeletionFailure(releaseError)) {
+												this._rlmChildSessions.set(run.id, finalizerSession);
+												this._rlmChildCleanupFailures.set(run.id, finalizerSubagent);
+											} else if (this._isPrecommitRlmSubagentDeletionFailure(releaseError)) {
+												// Keep the live host incarnation attached to the private unknown-
+												// durability lease so an exact-id retry can tombstone and close it.
+												this._rlmChildSessions.set(run.id, finalizerSession);
+											}
+										}
+										throw releaseError;
+									}
+									if (
+										run.status === "cancelled" &&
+										deletionState.durability !== "unknown" &&
+										!this._disposed &&
+										!this._disposing
+									) {
+										this._deletedRlmChildIds.add(run.id);
+										this._removeRlmSubagentTracking(run.id);
+									}
+									return { subagent: finalizerSubagent };
+								}
+								const result = await this._deleteResolvedRlmSubagent(finalizerSubagent, authority);
+								deletionState.durability = "absent";
+								return result;
+							},
 						);
-						if (run.status === "cancelled" && !this._disposed && !this._disposing) {
-							this._deletedRlmChildIds.add(run.id);
-							this._removeRlmSubagentTracking(run.id);
-						}
 					} catch {
-						await childSession?.disposeAsync().catch(() => undefined);
+						// Precommit failures retain the live maps; tombstoned close failures
+						// retain the coordinator-owned retry entry. A finalizer never bypasses
+						// that state machine with a direct host close.
 					}
-				} else if (!run.detachedDeletion) {
-					try {
-						if (childRuntime && this._subagentRuntimeHost) {
-							await this._subagentRuntimeHost.deleteRlmSubagentRuntime(run.id, childRuntime.session);
-						} else if (childSession) {
-							await childSession.disposeAsync();
-						}
-						if (run.status === "cancelled" && !this._disposed && !this._disposing) {
-							this._deletedRlmChildIds.add(run.id);
-							this._removeRlmSubagentTracking(run.id);
-						}
-					} catch {
-						// A failed best-effort retry remains available through the retained cleanup maps.
+				}
+				// Only an authoritative, successful no-row result proves this exact
+				// never-admitted dir is ours to remove. A durable tombstone retains it;
+				// ambiguity is quarantined privately rather than being coerced into an
+				// active, idle, or inactive public child.
+				if (!admissionCommitted && run.status === "cancelled" && !run.detachedDeletion) {
+					if (!runtimeCreationAttempted || deletionState.durability === "absent") {
+						// Before host creation begins, this exact reserved directory is still
+						// exclusively ours; no durability inference is required to remove it.
+						rmSync(childSessionDir, { recursive: true, force: true });
+						deletionState.durability = "absent";
+					} else if (deletionState.durability === "unknown" && !this._disposed && !this._disposing) {
+						// Preserve a private cleanup lease through finalization. Unlike an
+						// explicit-delete failure, it is neither listed nor selector-addressable.
+						this._rlmChildDeletionQuarantines.set(run.id, {
+							rlm_child_id: run.id,
+							active_session_id: null,
+							session_id: childSession?.sessionId ?? null,
+							...(childSession?.sessionFile ? { session_file: childSession.sessionFile } : {}),
+							session_name: sessionName,
+							session_dir: childSessionDir,
+							status: "error",
+						});
 					}
 				}
 			} finally {
 				if (run.detachedDeletion && childRuntime) {
-					try {
-						await this._deleteRlmSubagentSession(run.id, childRuntime.session);
-					} catch {
-						if (!this._disposed && !this._disposing) {
-							this._rlmChildSessions.set(run.id, childRuntime.session);
-							this._rlmChildCleanupFailures.set(run.id, run.detachedDeletion);
+					const publishedRuntime = childRuntime;
+					// The queued deletion may have completed before startup published an
+					// object. Join that exact owner, then release its settled single-flight
+					// slot before fencing and deleting the newly published incarnation.
+					const priorDeletion = this._deletingRlmChildren.get(run.id);
+					if (priorDeletion) {
+						await priorDeletion.promise.catch(() => undefined);
+						if (this._deletingRlmChildren.get(run.id) === priorDeletion) {
+							this._deletingRlmChildren.delete(run.id);
 						}
 					}
+					const publishedDeletion: RlmSubagentRegistryEntry = {
+						...run.detachedDeletion,
+						session_id: publishedRuntime.session.sessionId,
+						...(publishedRuntime.session.sessionFile
+							? { session_file: publishedRuntime.session.sessionFile }
+							: {}),
+					};
+					run.detachedDeletion = publishedDeletion;
+					await this._coordinateRlmSubagentDeletion(publishedDeletion, undefined, undefined, async (authority) => {
+						try {
+							await this._deleteRlmSubagentSession(run.id, publishedRuntime.session, authority);
+						} catch (error) {
+							if (!this._disposed && !this._disposing) {
+								this._rlmChildSessions.set(run.id, publishedRuntime.session);
+								this._rlmChildCleanupFailures.set(run.id, publishedDeletion);
+							}
+							throw error;
+						}
+						this._deletedRlmChildIds.add(run.id);
+						this._removeRlmSubagentTracking(run.id, run);
+						return { subagent: publishedDeletion };
+					}).catch(() => undefined);
 				}
 				if (this._activeRlmChildRuns.get(run.id) === run) {
 					if (this._rlmChildSessions.has(run.id)) {
@@ -10073,8 +10441,18 @@ export class AgentSession {
 						run.abort = noopRlmChildAbort;
 						run.unsubscribe = undefined;
 						run.session = undefined;
-					} else if (run.status !== "error" || run.detachedDeletion) {
+					} else if (
+						(run.status !== "error" || run.detachedDeletion) &&
+						!this._rlmChildCleanupFailures.has(run.id)
+					) {
 						this._removeRlmSubagentTracking(run.id, run);
+					} else if (this._rlmChildCleanupFailures.has(run.id)) {
+						// Unknown durability has a retry record but is not an active product
+						// child. Drop live tracking without clearing that internal record.
+						this._activeRlmChildRuns.delete(run.id);
+						run.unsubscribe?.();
+						run.abort = noopRlmChildAbort;
+						run.unsubscribe = undefined;
 					} else {
 						run.unsubscribe?.();
 						run.abort = noopRlmChildAbort;
@@ -10091,6 +10469,7 @@ export class AgentSession {
 		try {
 			if (requestAuthority) await run.publication.promise;
 			assertRequestCurrent();
+			throwIfCancelled();
 			admissionCommitted = true;
 			if (requestAuthority) requestAuthority.signal.removeEventListener("abort", revokeAdmission);
 		} catch (error) {
@@ -10109,7 +10488,7 @@ export class AgentSession {
 		prompt: string,
 		kwargs: Record<string, unknown> = {},
 		spawnCode?: string,
-		requestAuthority?: { signal: AbortSignal; isCurrent(): boolean },
+		requestAuthority?: { signal: AbortSignal },
 	): Promise<RlmSpawnHandle> {
 		return this._startRlmChildRun(prompt, kwargs, spawnCode, requestAuthority);
 	}

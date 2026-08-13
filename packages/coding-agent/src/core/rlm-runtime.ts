@@ -2,7 +2,7 @@ import type { ThinkingLevel } from "@earendil-works/pi-agent-core";
 import type { Api, Model, ServiceTier } from "@earendil-works/pi-ai";
 import type { AgentSession } from "./agent-session.js";
 import type { ToolDefinition } from "./extensions/index.js";
-import { contextAwareHostRequestHandler, createHostRequestHandler, type HostRequestHandler } from "./kernel/index.js";
+import { createHostRequestHandler, type HostRequestHandler } from "./kernel/index.js";
 
 export interface RlmRunRequest {
 	prompt: string;
@@ -11,7 +11,6 @@ export interface RlmRunRequest {
 	cellSourceCode?: string;
 	/** Dispatcher authority for this admission; revoked requests must not spawn. */
 	signal: AbortSignal;
-	isCurrent(): boolean;
 }
 
 export interface RlmSpawnHandle {
@@ -27,6 +26,8 @@ export interface RlmSubagentRegistryEntry {
 	rlm_child_id: string;
 	active_session_id: string | null;
 	session_id: string | null;
+	/** Persisted session path, when daemon discovery can identify this incarnation. */
+	session_file?: string;
 	session_name: string;
 	session_dir: string;
 	status: RlmSubagentRegistryStatus;
@@ -54,7 +55,7 @@ export interface RlmFindModelsResult {
 
 export type RlmRunHandler = (request: RlmRunRequest) => Promise<Record<string, unknown>>;
 export type RlmListSubagentsHandler = () => RlmListSubagentsResult | Promise<RlmListSubagentsResult>;
-export type RlmDeleteSubagentHandler = (target: string) => Promise<RlmDeleteSubagentResult>;
+export type RlmDeleteSubagentHandler = (target: string, signal: AbortSignal) => Promise<RlmDeleteSubagentResult>;
 export type RlmFindModelsHandler = (query: string, limit: number) => RlmFindModelsResult | Promise<RlmFindModelsResult>;
 
 const RLM_SUBAGENT_SESSION_NAME_MAX_LENGTH = 64;
@@ -159,16 +160,14 @@ export function createRlmRunHostHandler(handler: RlmRunHandler): HostRequestHand
 		}
 		const kwargs = isRecord(payload.kwargs) ? payload.kwargs : {};
 		const cellSourceCode = typeof payload.cellSourceCode === "string" ? payload.cellSourceCode : undefined;
-		if (context.signal.aborted || !context.isCurrent()) throw new Error("host request authority was revoked");
 		const result = await handler({
 			prompt: payload.prompt,
 			kwargs,
 			cellSourceCode,
 			signal: context.signal,
-			isCurrent: () => context.isCurrent(),
 		});
 		return result as unknown as Record<string, unknown>;
-	}, contextAwareHostRequestHandler);
+	});
 }
 
 /** Search a bounded authenticated model catalog without adding it to the system prompt. */
@@ -182,7 +181,7 @@ export function createRlmFindModelsHostHandler(handler: RlmFindModelsHandler): H
 			throw new Error(`rlm.find_models limit must be an integer from 1 to ${MAX_RLM_MODEL_SEARCH_LIMIT}`);
 		}
 		return { models: (await handler(payload.query, limit as number)).models };
-	}, contextAwareHostRequestHandler);
+	});
 }
 
 /** Expose the current parent session's RLM child registry to its kernel. */
@@ -190,18 +189,18 @@ export function createRlmListSubagentsHostHandler(handler: RlmListSubagentsHandl
 	return createHostRequestHandler(async (_payload, _context) => {
 		const { subagents } = await handler();
 		return { subagents };
-	}, contextAwareHostRequestHandler);
+	});
 }
 
 /** Delete one direct child selected from the current parent session's registry. */
 export function createRlmDeleteSubagentHostHandler(handler: RlmDeleteSubagentHandler): HostRequestHandler {
-	return createHostRequestHandler(async (payload, _context) => {
+	return createHostRequestHandler(async (payload, context) => {
 		if (typeof payload.target !== "string" || !payload.target.trim()) {
 			throw new Error("rlm.delete_subagent target must be a non-empty string");
 		}
-		const { subagent, outcome } = await handler(payload.target.trim());
+		const { subagent, outcome } = await handler(payload.target.trim(), context.signal);
 		return outcome === undefined ? { subagent } : { subagent, outcome };
-	}, contextAwareHostRequestHandler);
+	});
 }
 
 export interface RlmSubagentRuntime {
@@ -232,6 +231,70 @@ export interface CreateRlmSubagentRuntimeOptions {
 	onSessionPublished?: (session: AgentSession) => void;
 }
 
+/**
+ * What the host can prove about a cancelled, never-admitted child's deletion.
+ * This is deliberately not a public child status: uncertainty must never make a
+ * private artifact appear active, idle, or inactive.
+ */
+export type RlmSubagentDeletionDurability = "absent" | "tombstoned" | "unknown";
+
+export interface RlmSubagentReleaseOutcome {
+	deletionDurability: RlmSubagentDeletionDurability;
+}
+
+/** The durable phase reached by a host-owned deletion attempt. */
+export type RlmSubagentDeletionPhase = "precommit" | "tombstoned";
+
+/** A successful host deletion always proves a concrete durable outcome. */
+export interface RlmSubagentHostDeletionResult {
+	deletionDurability: Exclude<RlmSubagentDeletionDurability, "unknown">;
+}
+
+/**
+ * A typed host deletion failure. `precommit` guarantees that no durable
+ * tombstone was appended, so the caller must leave its live child tracking
+ * untouched. `tombstoned` means the registry commit is authoritative and only
+ * runtime cleanup remains retryable.
+ */
+export class RlmSubagentHostDeletionError extends Error {
+	readonly phase: RlmSubagentDeletionPhase;
+
+	constructor(phase: RlmSubagentDeletionPhase, cause: unknown) {
+		super(
+			phase === "precommit"
+				? "RLM subagent deletion did not commit"
+				: "RLM subagent tombstone committed but runtime close failed",
+			{ cause },
+		);
+		this.name = "RlmSubagentHostDeletionError";
+		this.phase = phase;
+	}
+}
+
+/**
+ * Authority held by the exact host request that asked to reconcile a private
+ * deletion lease. This is a typed host contract, never child-controlled data.
+ */
+export interface RlmSubagentDeletionAuthority {
+	/** Exact child incarnation this attempt is allowed to reconcile. */
+	childId: string;
+	sessionDir: string;
+	/**
+	 * Persisted/runtime incarnation fences. Passive deletion has no object
+	 * reference, so it must carry at least one of these when discovery has it.
+	 */
+	sessionFile?: string;
+	sessionId?: string;
+	/** Monotonic per-parent attempt token; never reused after an aborted owner. */
+	generation: number;
+	/**
+	 * Throws unless this exact generation still owns the exact child lease. The
+	 * daemon calls this after its asynchronous registry read and immediately
+	 * before the synchronous append/fsync boundary.
+	 */
+	assertCurrent(): void;
+}
+
 export interface SubagentRuntimeHost {
 	createRlmSubagentRuntime(options: CreateRlmSubagentRuntimeOptions): Promise<RlmSubagentRuntime>;
 	/** Persist host-owned completion before the child becomes passivation-eligible. */
@@ -241,8 +304,18 @@ export interface SubagentRuntimeHost {
 		runtime: RlmSubagentRuntime,
 		options: CreateRlmSubagentRuntimeOptions,
 		status: "done" | "error" | "cancelled",
-	) => Promise<void>;
+		authority?: RlmSubagentDeletionAuthority,
+	) => Promise<RlmSubagentReleaseOutcome>;
+	/** Re-check a release whose durability was unknown, without inventing a public child status. */
+	resolveRlmSubagentDeletion?(
+		childId: string,
+		authority: RlmSubagentDeletionAuthority,
+	): Promise<RlmSubagentDeletionDurability>;
 	/** Close or remove the host-owned child; session is absent when a persisted child is still passive. */
-	deleteRlmSubagentRuntime(childId: string, session?: AgentSession): Promise<void>;
+	deleteRlmSubagentRuntime(
+		childId: string,
+		session?: AgentSession,
+		authority?: RlmSubagentDeletionAuthority,
+	): Promise<RlmSubagentHostDeletionResult | undefined>;
 	disposeRlmSubagentRuntimes?(): Promise<void>;
 }

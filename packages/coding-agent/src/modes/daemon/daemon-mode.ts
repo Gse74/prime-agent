@@ -100,7 +100,13 @@ import {
 } from "../../core/cron-jobs.js";
 import { ORPHAN_PROCESS_JOURNAL_ENV } from "../../core/orphan-process-journal.js";
 import { PromptAdmissionCancelledError, waitForPromptAdmission } from "../../core/prompt-admission.js";
-import type { CreateRlmSubagentRuntimeOptions, SubagentRuntimeHost } from "../../core/rlm-runtime.js";
+import {
+	type CreateRlmSubagentRuntimeOptions,
+	type RlmSubagentDeletionAuthority,
+	type RlmSubagentDeletionDurability,
+	RlmSubagentHostDeletionError,
+	type SubagentRuntimeHost,
+} from "../../core/rlm-runtime.js";
 import {
 	canPassivateSession,
 	type IdleEvictionMinutes,
@@ -381,6 +387,8 @@ interface PersistedRlmSubagentRegistryEntry {
 	sessionName: string;
 	sessionDir: string;
 	sessionFile: string;
+	/** Exact saved-session incarnation; paths and directories may be recycled. */
+	sessionId: string;
 	parentSessionId: string;
 	parentSessionFile?: string;
 	rlmDepth?: number;
@@ -393,6 +401,11 @@ interface PersistedRlmSubagentRegistryEntry {
 	createdAt: number;
 	updatedAt: string;
 }
+
+/** A pre-session-id registry row is only usable to upgrade an exact resident. */
+type DeletionRlmSubagentRegistryEntry = Omit<PersistedRlmSubagentRegistryEntry, "sessionId"> & {
+	sessionId?: string;
+};
 
 type PassiveRlmRoot =
 	| { rootParentState: ActiveSessionState; rootInfo?: never }
@@ -936,6 +949,7 @@ export class AgentDaemon {
 			sessionName: string;
 			sessionDir: string;
 			sessionFile: string;
+			sessionId: string;
 			rlmDepth: number;
 			rlmMaxDepth: number;
 			rlmParentNodeId?: string;
@@ -953,6 +967,7 @@ export class AgentDaemon {
 			sessionName: input.sessionName,
 			sessionDir: input.sessionDir,
 			sessionFile: input.sessionFile,
+			sessionId: input.sessionId,
 			parentSessionId: parentSession.sessionId,
 			...(parentSession.sessionFile ? { parentSessionFile: parentSession.sessionFile } : {}),
 			rlmDepth: input.rlmDepth,
@@ -967,22 +982,147 @@ export class AgentDaemon {
 		});
 	}
 
-	private async recordRlmSubagentDeletion(parentState: ActiveSessionState, childId: string): Promise<void> {
-		const latest = (await this.readLatestRlmSubagentRegistry(parentState, true)).find(
-			(entry) => entry.childId === childId,
-		);
-		if (!latest || latest.status === "deleted") {
-			return;
+	/**
+	 * Strictly read the registry when absence would authorize destructive cleanup.
+	 * Passive discovery may skip a corrupt historical line, but deletion must not
+	 * mistake that ambiguity for proof that a child was never recorded. A row
+	 * written before session ids existed is retained only for an exact resident
+	 * session to upgrade; it is never evidence for passive cleanup.
+	 */
+	private async readCompleteRlmSubagentRegistryForDeletion(
+		parentState: ActiveSessionState,
+	): Promise<DeletionRlmSubagentRegistryEntry[] | undefined> {
+		const path = this.rlmSubagentRegistryPath(parentState.runtime.session);
+		if (!path) return undefined;
+		let lines: string[];
+		try {
+			lines = (await readFile(path, "utf8")).split(/\r?\n/);
+		} catch (error) {
+			if ((error as NodeJS.ErrnoException).code === "ENOENT") return [];
+			this.log(
+				`failed to read RLM subagent registry for deletion: ${error instanceof Error ? error.message : String(error)}`,
+			);
+			return undefined;
 		}
+		const latest = new Map<string, DeletionRlmSubagentRegistryEntry>();
+		for (const line of lines) {
+			const trimmed = line.trim();
+			if (!trimmed) continue;
+			try {
+				const entry = JSON.parse(trimmed) as Partial<DeletionRlmSubagentRegistryEntry>;
+				const validIsoTimestamp =
+					typeof entry.updatedAt === "string" &&
+					Number.isFinite(Date.parse(entry.updatedAt)) &&
+					new Date(Date.parse(entry.updatedAt)).toISOString() === entry.updatedAt;
+				const validModel =
+					entry.model === undefined ||
+					(typeof entry.model === "object" &&
+						entry.model !== null &&
+						!Array.isArray(entry.model) &&
+						typeof entry.model.provider === "string" &&
+						typeof entry.model.modelId === "string");
+				if (
+					entry.type !== "rlm_subagent" ||
+					typeof entry.childId !== "string" ||
+					typeof entry.sessionName !== "string" ||
+					typeof entry.sessionDir !== "string" ||
+					typeof entry.sessionFile !== "string" ||
+					(entry.sessionId !== undefined &&
+						(typeof entry.sessionId !== "string" || entry.sessionId.length === 0)) ||
+					typeof entry.parentSessionId !== "string" ||
+					entry.parentSessionId.length === 0 ||
+					(entry.parentSessionFile !== undefined && typeof entry.parentSessionFile !== "string") ||
+					(entry.rlmParentNodeId !== undefined && typeof entry.rlmParentNodeId !== "string") ||
+					(entry.prompt !== undefined && typeof entry.prompt !== "string") ||
+					(entry.spawnCode !== undefined && typeof entry.spawnCode !== "string") ||
+					!validModel ||
+					(entry.status !== "running" && entry.status !== "completed" && entry.status !== "deleted") ||
+					typeof entry.createdAt !== "number" ||
+					!Number.isSafeInteger(entry.createdAt) ||
+					entry.createdAt < 0 ||
+					!validIsoTimestamp ||
+					(entry.rlmDepth !== undefined && (!Number.isSafeInteger(entry.rlmDepth) || entry.rlmDepth < 0)) ||
+					(entry.rlmMaxDepth !== undefined && (!Number.isSafeInteger(entry.rlmMaxDepth) || entry.rlmMaxDepth < 0))
+				) {
+					return undefined;
+				}
+				latest.set(entry.childId, entry as DeletionRlmSubagentRegistryEntry);
+			} catch {
+				return undefined;
+			}
+		}
+		return [...latest.values()];
+	}
+
+	private async recordRlmSubagentDeletion(
+		parentState: ActiveSessionState,
+		childId: string,
+		authority?: RlmSubagentDeletionAuthority,
+		residentSession?: AgentSession,
+	): Promise<RlmSubagentDeletionDurability> {
+		const latest = await this.readCompleteRlmSubagentRegistryForDeletion(parentState);
+		// This check follows the registry read even when this compatible resident
+		// path has no coordinator authority.
+		authority?.assertCurrent();
+		if (!latest) return "unknown";
+		if (
+			authority &&
+			(authority.childId !== childId ||
+				typeof authority.sessionDir !== "string" ||
+				typeof authority.sessionFile !== "string" ||
+				authority.sessionFile.length === 0 ||
+				typeof authority.sessionId !== "string" ||
+				authority.sessionId.length === 0)
+		) {
+			authority.assertCurrent();
+			return "unknown";
+		}
+		const entry = latest.find((candidate) => candidate.childId === childId);
+		if (!entry) {
+			authority?.assertCurrent();
+			return "absent";
+		}
+		// Validate the saved-session header after the asynchronous registry read
+		// before any append can be considered. This fences authority-free resident
+		// cleanup just as strictly as coordinator-owned cleanup.
+		const info = await readSessionInfo(entry.sessionFile);
+		authority?.assertCurrent();
+		if (!info) return "unknown";
+		const residentMatchesHeader =
+			residentSession !== undefined &&
+			residentSession.sessionFile === entry.sessionFile &&
+			residentSession.sessionId === info.id &&
+			(entry.sessionId === undefined || entry.sessionId === info.id);
+		const authorityMatchesEntry =
+			authority !== undefined &&
+			authority.childId === entry.childId &&
+			authority.sessionDir === entry.sessionDir &&
+			authority.sessionFile === entry.sessionFile &&
+			authority.sessionId === entry.sessionId &&
+			info.id === entry.sessionId;
+		const legacyResidentUpgrade = entry.sessionId === undefined && authority === undefined && residentMatchesHeader;
+		if (!authorityMatchesEntry && !(authority === undefined && residentMatchesHeader)) return "unknown";
+		if (entry.sessionId === undefined && !legacyResidentUpgrade) return "unknown";
+		if (entry.status === "deleted" && !legacyResidentUpgrade) {
+			authority?.assertCurrent();
+			return "tombstoned";
+		}
+		// A legacy deleted row also crosses the append boundary once to persist
+		// the exact resident identity; subsequent retries observe the modern row.
+		// The header and authority are both checked immediately before the
+		// synchronous append/fsync boundary. Once append starts, finish it.
+		authority?.assertCurrent();
 		if (
 			!this.appendRlmSubagentRegistryEntry(parentState, {
-				...latest,
+				...entry,
+				sessionId: entry.sessionId ?? info.id,
 				status: "deleted",
 				updatedAt: new Date().toISOString(),
 			})
 		) {
-			throw new Error(`Failed to persist deletion for RLM subagent ${childId}`);
+			return "unknown";
 		}
+		return "tombstoned";
 	}
 
 	private readLatestRlmSubagentRegistry(
@@ -1029,6 +1169,8 @@ export class AgentDaemon {
 					typeof entry.sessionName !== "string" ||
 					typeof entry.sessionDir !== "string" ||
 					typeof entry.sessionFile !== "string" ||
+					typeof entry.sessionId !== "string" ||
+					entry.sessionId.length === 0 ||
 					(entry.status !== "running" && entry.status !== "completed" && entry.status !== "deleted") ||
 					(entry.rlmDepth !== undefined && (!Number.isSafeInteger(entry.rlmDepth) || entry.rlmDepth < 0)) ||
 					(entry.rlmMaxDepth !== undefined && (!Number.isSafeInteger(entry.rlmMaxDepth) || entry.rlmMaxDepth < 0))
@@ -1070,7 +1212,8 @@ export class AgentDaemon {
 				if (entry.status === "deleted" || visited.has(sessionKey)) continue;
 				visited.add(sessionKey);
 				const info = await readSessionInfo(entry.sessionFile);
-				if (!info) continue;
+				// A path is recyclable; passive authority belongs only to this saved header.
+				if (!info || info.id !== entry.sessionId) continue;
 				// A resident child walks its own registry as an outer root below. Avoid
 				// both duplicate rows and attributing its descendants to an ancestor.
 				if (!includeResident && this.findSessionBySessionFile(entry.sessionFile)) continue;
@@ -2243,6 +2386,7 @@ export class AgentDaemon {
 					sessionName: session.sessionName ?? childId,
 					sessionDir: metadata.sessionDir ?? dirname(state.runtime.session.sessionFile),
 					sessionFile: state.runtime.session.sessionFile,
+					sessionId: session.sessionId,
 					rlmDepth: session.rlmDepth,
 					rlmMaxDepth: session.rlmMaxDepth,
 					rlmParentNodeId: metadata.rlmParentNodeId,
@@ -2253,58 +2397,130 @@ export class AgentDaemon {
 					createdAt: metadata.createdAt,
 				});
 			},
-			releaseRlmSubagentRuntime: async (runtime, options, status) => {
-				// Persist the deletion boundary first, but never let a registry failure
-				// strand the cancelled child as a stale resident session.
-				let deletionError: unknown;
-				if (status === "cancelled") {
-					try {
-						await this.recordRlmSubagentDeletion(parentState, options.id);
-					} catch (error) {
-						deletionError = error;
-					}
-				}
-				const state = [...this.sessions.values()].find(
-					(candidate) =>
-						candidate.runtime.metadata.kind === "subagent" &&
-						candidate.runtime.metadata.parentActiveSessionId === parentState.activeSessionId &&
-						candidate.runtime.metadata.rlmChildId === options.id &&
-						candidate.runtime.session === runtime.session,
-				);
-				if (state) {
-					await this.closeSession(state, status === "cancelled" ? "killed" : "completed");
-				} else {
-					await runtime.session.disposeAsync();
-				}
-				if (deletionError !== undefined) throw deletionError;
-			},
-			deleteRlmSubagentRuntime: async (childId, session) => {
-				const state = [...this.sessions.values()].find(
-					(candidate) =>
-						candidate.runtime.metadata.kind === "subagent" &&
-						candidate.runtime.metadata.parentActiveSessionId === parentState.activeSessionId &&
-						candidate.runtime.metadata.rlmChildId === childId,
-				);
-				const persisted = (await this.readLatestRlmSubagentRegistry(parentState, true)).find(
-					(entry) => entry.childId === childId,
-				);
-				const childSessionFile = persisted?.sessionFile ?? state?.runtime.session.sessionFile;
-				// Persist the deletion boundary before tearing down the runtime. As with a
-				// resident child, deletion keeps its transcript and artifact tree on disk.
-				await this.recordRlmSubagentDeletion(parentState, childId);
-				const staleSession = state && session && state.runtime.session !== session ? session : undefined;
+			releaseRlmSubagentRuntime: async (runtime, options, status, authority) => {
 				try {
-					if (state) {
-						await this.closeSession(state, "killed", false);
-					} else {
-						await session?.disposeAsync();
+					authority?.assertCurrent();
+					// Resolve the exact resident incarnation before any tombstone append. An
+					// older finalizer can share both child id and directory with its
+					// replacement, so neither field is an object-identity fence.
+					const state = [...this.sessions.values()].find(
+						(candidate) =>
+							candidate.runtime.metadata.kind === "subagent" &&
+							candidate.runtime.metadata.parentActiveSessionId === parentState.activeSessionId &&
+							candidate.runtime.metadata.rlmChildId === options.id,
+					);
+					if (
+						!state ||
+						state.runtime.session !== runtime.session ||
+						state.runtime.metadata.sessionDir !== options.sessionDir ||
+						(authority !== undefined &&
+							(state.runtime.metadata.sessionDir !== authority.sessionDir ||
+								(typeof authority.sessionFile === "string" &&
+									state.runtime.session.sessionFile !== authority.sessionFile) ||
+								(typeof authority.sessionId === "string" &&
+									state.runtime.session.sessionId !== authority.sessionId)))
+					) {
+						throw new Error("RLM subagent release does not match the resident runtime incarnation");
 					}
-				} finally {
-					await staleSession?.disposeAsync();
+
+					let deletionDurability: RlmSubagentDeletionDurability = "unknown";
+					if (status === "cancelled") {
+						deletionDurability = await this.recordRlmSubagentDeletion(
+							parentState,
+							options.id,
+							authority,
+							state.runtime.session,
+						);
+						if (deletionDurability === "unknown") {
+							throw new Error("RLM subagent deletion durability is still unknown");
+						}
+					}
+
+					try {
+						if (deletionDurability === "absent") authority?.assertCurrent();
+						await this.closeSession(state, status === "cancelled" ? "killed" : "completed");
+					} catch (error) {
+						if (deletionDurability === "tombstoned") {
+							throw new RlmSubagentHostDeletionError("tombstoned", error);
+						}
+						throw error;
+					}
+					return { deletionDurability };
+				} catch (error) {
+					if (error instanceof RlmSubagentHostDeletionError) throw error;
+					throw new RlmSubagentHostDeletionError("precommit", error);
 				}
-				// A killed close can join a passivation close that already skipped killed cleanup.
-				if (childSessionFile) {
-					this.cancelScheduledJobsForSessionFile(childSessionFile);
+			},
+			resolveRlmSubagentDeletion: (childId, authority) =>
+				this.recordRlmSubagentDeletion(parentState, childId, authority),
+			deleteRlmSubagentRuntime: async (childId, session, authority) => {
+				try {
+					authority?.assertCurrent();
+					const state = [...this.sessions.values()].find(
+						(candidate) =>
+							candidate.runtime.metadata.kind === "subagent" &&
+							candidate.runtime.metadata.parentActiveSessionId === parentState.activeSessionId &&
+							candidate.runtime.metadata.rlmChildId === childId,
+					);
+					const persisted = (await this.readLatestRlmSubagentRegistry(parentState, true)).find(
+						(entry) => entry.childId === childId,
+					);
+					// Concrete deletion requires exact object identity. A passive request and a
+					// post-tombstone cleanup retry have no resident state, so both must bind to
+					// the exact persisted incarnation before they can touch its tombstone or jobs.
+					const persistedMatchesAuthority =
+						persisted !== undefined &&
+						authority !== undefined &&
+						persisted.sessionDir === authority.sessionDir &&
+						typeof authority.sessionFile === "string" &&
+						persisted.sessionFile === authority.sessionFile &&
+						typeof authority.sessionId === "string" &&
+						persisted.sessionId === authority.sessionId;
+					const suppliedSessionMatchesPersisted =
+						session === undefined ||
+						(persistedMatchesAuthority &&
+							(typeof authority?.sessionFile !== "string" || session.sessionFile === authority.sessionFile) &&
+							(typeof authority?.sessionId !== "string" || session.sessionId === authority.sessionId));
+					if (
+						(state !== undefined && session !== undefined && state.runtime.session !== session) ||
+						(state !== undefined && session === undefined) ||
+						(state === undefined && session === undefined && !persistedMatchesAuthority) ||
+						(state === undefined && session !== undefined && !suppliedSessionMatchesPersisted) ||
+						(authority !== undefined &&
+							(state !== undefined
+								? state.runtime.metadata.sessionDir !== authority.sessionDir ||
+									(typeof authority.sessionFile === "string" &&
+										state.runtime.session.sessionFile !== authority.sessionFile) ||
+									(typeof authority.sessionId === "string" &&
+										state.runtime.session.sessionId !== authority.sessionId)
+								: !persistedMatchesAuthority))
+					) {
+						throw new Error("RLM subagent deletion does not match the resident runtime incarnation");
+					}
+					const childSessionFile = persisted?.sessionFile ?? state?.runtime.session.sessionFile;
+					const deletionDurability = await this.recordRlmSubagentDeletion(
+						parentState,
+						childId,
+						authority,
+						state?.runtime.session,
+					);
+					if (deletionDurability === "unknown") {
+						throw new Error("RLM subagent deletion durability is still unknown");
+					}
+					try {
+						if (deletionDurability === "absent") authority?.assertCurrent();
+						if (state) await this.closeSession(state, "killed", false);
+						if (childSessionFile) this.cancelScheduledJobsForSessionFile(childSessionFile);
+					} catch (error) {
+						if (deletionDurability === "tombstoned") {
+							throw new RlmSubagentHostDeletionError("tombstoned", error);
+						}
+						throw error;
+					}
+					return { deletionDurability };
+				} catch (error) {
+					if (error instanceof RlmSubagentHostDeletionError) throw error;
+					throw new RlmSubagentHostDeletionError("precommit", error);
 				}
 			},
 			disposeRlmSubagentRuntimes: async () => {
@@ -2410,6 +2626,7 @@ export class AgentDaemon {
 						sessionName: options.sessionName,
 						sessionDir: options.sessionDir,
 						sessionFile: runtime.session.sessionFile,
+						sessionId: runtime.session.sessionId,
 						rlmDepth: options.rlmDepth,
 						rlmMaxDepth: options.rlmMaxDepth,
 						rlmParentNodeId: options.rlmParentNodeId,

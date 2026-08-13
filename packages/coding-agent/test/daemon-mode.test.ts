@@ -779,7 +779,10 @@ describe("daemon mode helpers", () => {
 		let internals: {
 			sessions: Map<string, ActiveSessionState>;
 			closeSession: (state: ActiveSessionState, reason: "completed" | "killed") => Promise<void>;
-			recordRlmSubagentDeletion(parentState: ActiveSessionState, childId: string): Promise<void>;
+			recordRlmSubagentDeletion(
+				parentState: ActiveSessionState,
+				childId: string,
+			): Promise<"absent" | "tombstoned" | "unknown">;
 			createSubagentRuntimeHost(parentState: ActiveSessionState): SubagentRuntimeHost;
 		};
 		const closeSession = vi.fn(async (state: ActiveSessionState) => {
@@ -789,7 +792,7 @@ describe("daemon mode helpers", () => {
 		internals.sessions.set(parentState.activeSessionId, parentState);
 		internals.sessions.set(childState.activeSessionId, childState);
 		internals.closeSession = closeSession;
-		const recordDeletion = vi.fn(async () => undefined);
+		const recordDeletion = vi.fn(async () => "tombstoned" as const);
 		internals.recordRlmSubagentDeletion = recordDeletion;
 
 		await internals
@@ -810,13 +813,15 @@ describe("daemon mode helpers", () => {
 				{ id: "child-1" } as CreateRlmSubagentRuntimeOptions,
 				"cancelled",
 			);
-		expect(recordDeletion).toHaveBeenCalledWith(parentState, "child-1");
+		expect(recordDeletion).toHaveBeenCalledWith(parentState, "child-1", undefined, childState.runtime.session);
 		expect(recordDeletion.mock.invocationCallOrder[0]).toBeLessThan(closeSession.mock.invocationCallOrder[1]!);
 		expect(closeSession).toHaveBeenLastCalledWith(childState, "killed");
 		expect(internals.sessions.has(childState.activeSessionId)).toBe(false);
 
-		// A registry failure must not strand the cancelled child as a stale resident session.
+		// A registry failure is precommit: keep the live incarnation resident and
+		// addressable so a later owner can retry the durable tombstone and close once.
 		internals.sessions.set(childState.activeSessionId, childState);
+		const closeCountBeforeFailure = closeSession.mock.calls.length;
 		internals.recordRlmSubagentDeletion = vi.fn(async () => {
 			throw new Error("registry write failed");
 		});
@@ -828,9 +833,616 @@ describe("daemon mode helpers", () => {
 					{ id: "child-1" } as CreateRlmSubagentRuntimeOptions,
 					"cancelled",
 				),
-		).rejects.toThrow("registry write failed");
+		).rejects.toMatchObject({ name: "RlmSubagentHostDeletionError", phase: "precommit" });
+		expect(closeSession).toHaveBeenCalledTimes(closeCountBeforeFailure);
+		expect(internals.sessions.get(childState.activeSessionId)).toBe(childState);
+
+		const retryDeletion = vi.fn(async () => "tombstoned" as const);
+		internals.recordRlmSubagentDeletion = retryDeletion;
+		await expect(
+			internals
+				.createSubagentRuntimeHost(parentState)
+				.releaseRlmSubagentRuntime?.(
+					{ session: childState.runtime.session },
+					{ id: "child-1" } as CreateRlmSubagentRuntimeOptions,
+					"cancelled",
+				),
+		).resolves.toEqual({ deletionDurability: "tombstoned" });
+		expect(retryDeletion).toHaveBeenCalledOnce();
+		expect(closeSession).toHaveBeenCalledTimes(closeCountBeforeFailure + 1);
 		expect(closeSession).toHaveBeenLastCalledWith(childState, "killed");
 		expect(internals.sessions.has(childState.activeSessionId)).toBe(false);
+	});
+
+	it("fences stale same-id same-directory daemon release and delete by runtime identity", async () => {
+		const daemon = new AgentDaemon("/tmp/prime-agent-daemon-incarnation-test.sock", {
+			defaultSessionConfig: { agentDir: "/tmp", cwd: "/tmp" },
+			createRuntime: vi.fn(),
+		});
+		const parentState = makeState("parent-incarnation");
+		const oldState = makeState("old-incarnation", parentState.activeSessionId);
+		const newState = makeState("new-incarnation", parentState.activeSessionId);
+		const sessionDir = "/tmp/recycled-child-directory";
+		const oldSession = {
+			sessionFile: `${sessionDir}/old.jsonl`,
+			disposeAsync: vi.fn(async () => {}),
+		};
+		const newSession = {
+			sessionFile: `${sessionDir}/new.jsonl`,
+			disposeAsync: vi.fn(async () => {}),
+		};
+		for (const [state, session] of [
+			[oldState, oldSession],
+			[newState, newSession],
+		] as const) {
+			state.runtime = {
+				...state.runtime,
+				metadata: {
+					kind: "subagent",
+					createdAt: 1,
+					parentActiveSessionId: parentState.activeSessionId,
+					rlmChildId: "recycled-child",
+					sessionDir,
+				},
+				session,
+			} as never;
+		}
+		const internals = daemon as unknown as {
+			sessions: Map<string, ActiveSessionState>;
+			closeSession: ReturnType<typeof vi.fn>;
+			recordRlmSubagentDeletion: ReturnType<typeof vi.fn>;
+			readLatestRlmSubagentRegistry: ReturnType<typeof vi.fn>;
+			createSubagentRuntimeHost(parent: ActiveSessionState): SubagentRuntimeHost;
+		};
+		internals.sessions.set(parentState.activeSessionId, parentState);
+		// Model recreation: the old object is no longer resident, while the new
+		// object has exactly the same child id and directory.
+		internals.sessions.set(newState.activeSessionId, newState);
+		internals.closeSession = vi.fn(async (state: ActiveSessionState) => {
+			internals.sessions.delete(state.activeSessionId);
+		});
+		internals.recordRlmSubagentDeletion = vi.fn(async () => "tombstoned" as const);
+		internals.readLatestRlmSubagentRegistry = vi.fn(async () => [
+			{ childId: "recycled-child", sessionDir, sessionFile: newSession.sessionFile },
+		]);
+		const host = internals.createSubagentRuntimeHost(parentState);
+		const options = { id: "recycled-child", sessionDir } as CreateRlmSubagentRuntimeOptions;
+
+		await expect(
+			host.releaseRlmSubagentRuntime?.({ session: oldSession } as never, options, "cancelled"),
+		).rejects.toMatchObject({ name: "RlmSubagentHostDeletionError", phase: "precommit" });
+		await expect(host.deleteRlmSubagentRuntime("recycled-child", oldSession as never)).rejects.toMatchObject({
+			name: "RlmSubagentHostDeletionError",
+			phase: "precommit",
+		});
+		expect(internals.recordRlmSubagentDeletion).not.toHaveBeenCalled();
+		expect(internals.closeSession).not.toHaveBeenCalled();
+		expect(oldSession.disposeAsync).not.toHaveBeenCalled();
+		expect(newSession.disposeAsync).not.toHaveBeenCalled();
+		expect(internals.sessions.get(newState.activeSessionId)).toBe(newState);
+
+		await expect(
+			host.releaseRlmSubagentRuntime?.({ session: newSession } as never, options, "cancelled"),
+		).resolves.toEqual({ deletionDurability: "tombstoned" });
+		expect(internals.recordRlmSubagentDeletion).toHaveBeenCalledOnce();
+		expect(internals.closeSession).toHaveBeenCalledOnce();
+		expect(internals.closeSession).toHaveBeenCalledWith(newState, "killed");
+	});
+
+	it("classifies scheduler failure after a daemon tombstone as postcommit", async () => {
+		const daemon = new AgentDaemon("/tmp/prime-agent-daemon-postcommit-test.sock", {
+			defaultSessionConfig: { agentDir: "/tmp", cwd: "/tmp" },
+			createRuntime: vi.fn(),
+		});
+		const parentState = makeState("parent-postcommit");
+		const childState = makeState("child-postcommit", parentState.activeSessionId);
+		const sessionDir = "/tmp/postcommit-child";
+		const session = { sessionFile: `${sessionDir}/child.jsonl` };
+		childState.runtime = {
+			...childState.runtime,
+			metadata: {
+				kind: "subagent",
+				createdAt: 1,
+				parentActiveSessionId: parentState.activeSessionId,
+				rlmChildId: "postcommit-child",
+				sessionDir,
+			},
+			session,
+		} as never;
+		const internals = daemon as unknown as {
+			sessions: Map<string, ActiveSessionState>;
+			closeSession: ReturnType<typeof vi.fn>;
+			recordRlmSubagentDeletion: ReturnType<typeof vi.fn>;
+			readLatestRlmSubagentRegistry: ReturnType<typeof vi.fn>;
+			cancelScheduledJobsForSessionFile: ReturnType<typeof vi.fn>;
+			createSubagentRuntimeHost(parent: ActiveSessionState): SubagentRuntimeHost;
+		};
+		internals.sessions.set(childState.activeSessionId, childState);
+		internals.closeSession = vi.fn(async () => {});
+		internals.recordRlmSubagentDeletion = vi.fn(async () => "tombstoned" as const);
+		internals.readLatestRlmSubagentRegistry = vi.fn(async () => [
+			{ childId: "postcommit-child", sessionDir, sessionFile: session.sessionFile },
+		]);
+		internals.cancelScheduledJobsForSessionFile = vi.fn(() => {
+			throw new Error("scheduler cleanup failed");
+		});
+
+		await expect(
+			internals
+				.createSubagentRuntimeHost(parentState)
+				.deleteRlmSubagentRuntime("postcommit-child", session as never),
+		).rejects.toMatchObject({ name: "RlmSubagentHostDeletionError", phase: "tombstoned" });
+		expect(internals.recordRlmSubagentDeletion).toHaveBeenCalledOnce();
+		expect(internals.closeSession).toHaveBeenCalledOnce();
+	});
+
+	it("reports durable retention only for actual daemon deletion tombstones", async () => {
+		const tempDir = mkdtempSync(join(tmpdir(), "prime-agent-daemon-release-ownership-"));
+		try {
+			const fixture = makePersistedRlmDaemonFixture(tempDir);
+			const internals = fixture.daemon as unknown as {
+				sessions: Map<string, ActiveSessionState>;
+				createRuntime(command: Extract<DaemonCommand, { type: "create" }>): Promise<ActiveSessionState>;
+				createRlmSubagentRuntime(
+					parentState: ActiveSessionState,
+					options: CreateRlmSubagentRuntimeOptions,
+				): Promise<ActiveSessionState["runtime"]>;
+				createSubagentRuntimeHost(parentState: ActiveSessionState): SubagentRuntimeHost;
+				appendRlmSubagentRegistryEntry(parentState: ActiveSessionState, entry: { status: string }): boolean;
+			};
+			const parentState = await internals.createRuntime({ type: "create", sessionPath: fixture.parentSessionFile });
+			Object.assign(parentState.runtime.session, {
+				isSessionActive: false,
+				isStreaming: false,
+				isCompacting: false,
+				isBashRunning: false,
+				state: { pendingToolCalls: new Set(), streamingMessage: undefined },
+				thinkingLevel: "off",
+				hasRunningRlmChildren: () => false,
+				getSessionActionSnapshot: () => ({ queuedCount: 0, steering: [], followUps: [] }),
+			});
+			const optionsFor = (id: string): CreateRlmSubagentRuntimeOptions => ({
+				parentSession: parentState.runtime.session,
+				id,
+				prompt: `release ${id}`,
+				sessionName: id,
+				sessionDir: join(fixture.parentArtifactDir, id),
+				model: { provider: "test", id: "model" } as Model<Api>,
+				thinkingLevel: "off",
+				serviceTier: null,
+				scopedModels: [],
+				activeToolNames: [],
+				customTools: [],
+				includeGoals: false,
+				includeCompactSkill: false,
+				rlmDepth: 1,
+				rlmMaxDepth: 4,
+				rlmParentNodeId: id,
+			});
+			const host = internals.createSubagentRuntimeHost(parentState);
+			const registryPath = join(fixture.parentArtifactDir, "rlm-subagents.jsonl");
+			const validHistoryEntry = JSON.parse(readFileSync(registryPath, "utf8")) as Record<string, unknown>;
+
+			// A real resident child with its row removed has no durable owner. The host
+			// still closes it, and explicitly proves the artifact is absent.
+			const noRowOptions = optionsFor("release-no-row");
+			const noRowRuntime = await internals.createRlmSubagentRuntime(parentState, noRowOptions);
+			writeFileSync(
+				registryPath,
+				`${readFileSync(registryPath, "utf8")
+					.split("\n")
+					.filter((line) => !line.includes('"childId":"release-no-row"'))
+					.filter(Boolean)
+					.join("\n")}\n`,
+			);
+			await expect(host.releaseRlmSubagentRuntime?.(noRowRuntime, noRowOptions, "cancelled")).resolves.toEqual({
+				deletionDurability: "absent",
+			});
+			expect([...internals.sessions.values()].some((state) => state.runtime.session === noRowRuntime.session)).toBe(
+				false,
+			);
+
+			// The ordinary daemon append/fsync path records the tombstone before close.
+			const retainedOptions = optionsFor("release-tombstoned");
+			const retainedRuntime = await internals.createRlmSubagentRuntime(parentState, retainedOptions);
+			await expect(host.releaseRlmSubagentRuntime?.(retainedRuntime, retainedOptions, "cancelled")).resolves.toEqual(
+				{
+					deletionDurability: "tombstoned",
+				},
+			);
+			expect(readFileSync(registryPath, "utf8")).toContain('"childId":"release-tombstoned"');
+			expect(readFileSync(registryPath, "utf8")).toContain('"status":"deleted"');
+
+			// Every historical line is authority-sensitive: an unrelated syntactically
+			// valid but schema-truncated row makes release durability unknown rather
+			// than authorizing artifact removal as if the child were absent.
+			for (const [label, patch] of [
+				["missing-parent-session-id", { parentSessionId: undefined }],
+				["missing-created-at", { createdAt: undefined }],
+				["missing-updated-at", { updatedAt: undefined }],
+				["malformed-model", { model: { provider: "test" } }],
+			] as const) {
+				const options = optionsFor(`release-${label}`);
+				const runtime = await internals.createRlmSubagentRuntime(parentState, options);
+				writeFileSync(
+					registryPath,
+					`${JSON.stringify(validHistoryEntry)}\n${JSON.stringify({
+						...validHistoryEntry,
+						childId: `unrelated-${label}`,
+						...patch,
+					})}\n`,
+				);
+				await expect(host.releaseRlmSubagentRuntime?.(runtime, options, "cancelled")).rejects.toMatchObject({
+					name: "RlmSubagentHostDeletionError",
+					phase: "precommit",
+				});
+				expect([...internals.sessions.values()].some((state) => state.runtime.session === runtime.session)).toBe(
+					true,
+				);
+				expect(existsSync(options.sessionDir)).toBe(true);
+			}
+
+			// Restore complete history so this control reaches the append boundary.
+			writeFileSync(registryPath, `${JSON.stringify(validHistoryEntry)}\n`);
+
+			// A deterministic append/fsync failure likewise closes the real resident
+			// runtime but leaves durable ownership unknown, so the caller retains it.
+			const failedOptions = optionsFor("release-write-failed");
+			const failedRuntime = await internals.createRlmSubagentRuntime(parentState, failedOptions);
+			const append = vi.spyOn(internals, "appendRlmSubagentRegistryEntry").mockReturnValue(false);
+			await expect(
+				host.releaseRlmSubagentRuntime?.(failedRuntime, failedOptions, "cancelled"),
+			).rejects.toMatchObject({
+				name: "RlmSubagentHostDeletionError",
+				phase: "precommit",
+			});
+			expect(append).toHaveBeenCalledWith(parentState, expect.objectContaining({ status: "deleted" }));
+			expect([...internals.sessions.values()].some((state) => state.runtime.session === failedRuntime.session)).toBe(
+				true,
+			);
+
+			// A malformed registry history cannot prove that a child is absent.
+			const malformedOptions = optionsFor("release-malformed");
+			const malformedRuntime = await internals.createRlmSubagentRuntime(parentState, malformedOptions);
+			writeFileSync(registryPath, `${readFileSync(registryPath, "utf8")}not-json\n`);
+			await expect(
+				host.releaseRlmSubagentRuntime?.(malformedRuntime, malformedOptions, "cancelled"),
+			).rejects.toMatchObject({ name: "RlmSubagentHostDeletionError", phase: "precommit" });
+			expect(
+				[...internals.sessions.values()].some((state) => state.runtime.session === malformedRuntime.session),
+			).toBe(true);
+
+			// An unreadable registry has the same fail-closed result, rather than
+			// treating the missing child row as authority to remove artifacts.
+			append.mockRestore();
+			const readFaultOptions = optionsFor("release-read-fault");
+			const readFaultRuntime = await internals.createRlmSubagentRuntime(parentState, readFaultOptions);
+			rmSync(registryPath);
+			mkdirSync(registryPath);
+			await expect(
+				host.releaseRlmSubagentRuntime?.(readFaultRuntime, readFaultOptions, "cancelled"),
+			).rejects.toMatchObject({ name: "RlmSubagentHostDeletionError", phase: "precommit" });
+			expect(
+				[...internals.sessions.values()].some((state) => state.runtime.session === readFaultRuntime.session),
+			).toBe(true);
+		} finally {
+			rmSync(tempDir, { recursive: true, force: true });
+		}
+	});
+
+	it("fails closed for incomplete or passive deletion and upgrades only an exact resident legacy row", async () => {
+		const tempDir = mkdtempSync(join(tmpdir(), "prime-agent-daemon-resident-deletion-"));
+		try {
+			const fixture = makePersistedRlmDaemonFixture(tempDir);
+			const internals = fixture.daemon as unknown as {
+				createRuntime(command: Extract<DaemonCommand, { type: "create" }>): Promise<ActiveSessionState>;
+				createSubagentRuntimeHost(parent: ActiveSessionState): SubagentRuntimeHost;
+				closeSession(state: ActiveSessionState, reason: "killed", allowPassivation: false): Promise<void>;
+				recordRlmSubagentDeletion(
+					parentState: ActiveSessionState,
+					childId: string,
+					authority?: { assertCurrent(): void; childId?: string; sessionDir?: string },
+					residentSession?: ActiveSessionState["runtime"]["session"],
+				): Promise<"absent" | "tombstoned" | "unknown">;
+			};
+			const parent = await internals.createRuntime({ type: "create", sessionPath: fixture.parentSessionFile });
+			const child = await internals.createRuntime({ type: "create", sessionPath: fixture.childSessionFile });
+			const registryPath = join(fixture.parentArtifactDir, "rlm-subagents.jsonl");
+			const modern = readFileSync(registryPath, "utf8");
+			const host = internals.createSubagentRuntimeHost(parent);
+			const close = vi.spyOn(internals, "closeSession");
+			const incompleteAuthority = {
+				childId: fixture.childId,
+				sessionDir: fixture.childSessionDir,
+				generation: 1,
+				assertCurrent: () => {},
+			};
+
+			// The public host path must fail before both tombstone append and resident close.
+			await expect(
+				host.deleteRlmSubagentRuntime(fixture.childId, child.runtime.session, incompleteAuthority),
+			).rejects.toMatchObject({ name: "RlmSubagentHostDeletionError", phase: "precommit" });
+			expect(close).not.toHaveBeenCalled();
+			expect(readFileSync(registryPath, "utf8")).toBe(modern);
+
+			// A coordinator-shaped request that omits either incarnation fence must
+			// not use a matching resident object as a fallback authorization.
+			await expect(
+				internals.recordRlmSubagentDeletion(
+					parent,
+					fixture.childId,
+					{
+						childId: fixture.childId,
+						sessionDir: fixture.childSessionDir,
+						assertCurrent: () => {},
+					},
+					child.runtime.session,
+				),
+			).resolves.toBe("unknown");
+			expect(readFileSync(registryPath, "utf8")).toBe(modern);
+
+			// A passive authority-free request has no incarnation proof and cannot
+			// turn a valid current registry record into a destructive append.
+			await expect(internals.recordRlmSubagentDeletion(parent, fixture.childId)).resolves.toBe("unknown");
+			expect(readFileSync(registryPath, "utf8")).toBe(modern);
+
+			const legacy = JSON.parse(modern) as Record<string, unknown>;
+			delete legacy.sessionId;
+			writeFileSync(registryPath, `${JSON.stringify(legacy)}\n`);
+			await expect(
+				internals.recordRlmSubagentDeletion(parent, fixture.childId, undefined, child.runtime.session),
+			).resolves.toBe("tombstoned");
+			const entries = readFileSync(registryPath, "utf8")
+				.trim()
+				.split(/\r?\n/u)
+				.map((line) => JSON.parse(line) as Record<string, unknown>);
+			expect(entries).toHaveLength(2);
+			expect(entries[1]).toMatchObject({
+				childId: fixture.childId,
+				status: "deleted",
+				sessionId: child.runtime.session.sessionId,
+			});
+
+			// An already-deleted legacy row still needs one identity-upgrade append so
+			// retained cleanup retries can later prove the exact tombstoned incarnation.
+			writeFileSync(registryPath, `${JSON.stringify({ ...legacy, status: "deleted" })}\n`);
+			await expect(
+				internals.recordRlmSubagentDeletion(parent, fixture.childId, undefined, child.runtime.session),
+			).resolves.toBe("tombstoned");
+			const deletedEntries = readFileSync(registryPath, "utf8")
+				.trim()
+				.split(/\r?\n/u)
+				.map((line) => JSON.parse(line) as Record<string, unknown>);
+			expect(deletedEntries).toHaveLength(2);
+			expect(deletedEntries[1]).toMatchObject({
+				childId: fixture.childId,
+				status: "deleted",
+				sessionId: child.runtime.session.sessionId,
+			});
+		} finally {
+			rmSync(tempDir, { recursive: true, force: true });
+		}
+	});
+
+	it("rechecks retry authority before appending a daemon deletion tombstone", async () => {
+		const tempDir = mkdtempSync(join(tmpdir(), "prime-agent-daemon-deletion-authority-"));
+		try {
+			const fixture = makePersistedRlmDaemonFixture(tempDir);
+			const internals = fixture.daemon as unknown as {
+				createRuntime(command: Extract<DaemonCommand, { type: "create" }>): Promise<ActiveSessionState>;
+				recordRlmSubagentDeletion(
+					parentState: ActiveSessionState,
+					childId: string,
+					authority?: {
+						childId?: string;
+						sessionDir?: string;
+						sessionFile?: string;
+						sessionId?: string;
+						assertCurrent(): void;
+					},
+				): Promise<"absent" | "tombstoned" | "unknown">;
+			};
+			const parentState = await internals.createRuntime({ type: "create", sessionPath: fixture.parentSessionFile });
+			const registryPath = join(fixture.parentArtifactDir, "rlm-subagents.jsonl");
+			const before = readFileSync(registryPath, "utf8");
+			const revoked = new Error("host request authority was revoked");
+
+			// The complete asynchronous registry read must not become authority to
+			// append after the caller has been revoked.
+			await expect(
+				internals.recordRlmSubagentDeletion(parentState, fixture.childId, {
+					assertCurrent: () => {
+						throw revoked;
+					},
+				}),
+			).rejects.toBe(revoked);
+			expect(readFileSync(registryPath, "utf8")).toBe(before);
+
+			await expect(
+				internals.recordRlmSubagentDeletion(parentState, fixture.childId, {
+					childId: fixture.childId,
+					sessionDir: fixture.childSessionDir,
+					sessionFile: fixture.childSessionFile,
+					sessionId: JSON.parse(before).sessionId as string,
+					assertCurrent: () => {},
+				}),
+			).resolves.toBe("tombstoned");
+			expect(readFileSync(registryPath, "utf8").match(/"childId":"child-1"/g)).toHaveLength(2);
+			expect(readFileSync(registryPath, "utf8").match(/"status":"deleted"/g)).toHaveLength(1);
+			await expect(
+				internals.recordRlmSubagentDeletion(parentState, "unknown", {
+					childId: "unknown",
+					sessionDir: "/tmp/unknown",
+					assertCurrent: () => {},
+				}),
+			).resolves.toBe("unknown");
+		} finally {
+			rmSync(tempDir, { recursive: true, force: true });
+		}
+	});
+
+	it("fences passive deletion by its persisted incarnation and retries only post-tombstone cleanup", async () => {
+		const tempDir = mkdtempSync(join(tmpdir(), "prime-agent-daemon-passive-delete-incarnation-"));
+		try {
+			const fixture = makePersistedRlmDaemonFixture(tempDir);
+			const internals = fixture.daemon as unknown as {
+				createRuntime(command: Extract<DaemonCommand, { type: "create" }>): Promise<ActiveSessionState>;
+				createSubagentRuntimeHost(parent: ActiveSessionState): SubagentRuntimeHost;
+				closeSession(state: ActiveSessionState, reason: "killed", allowPassivation: false): Promise<void>;
+				cancelScheduledJobsForSessionFile(sessionFile: string): void;
+			};
+			const parent = await internals.createRuntime({ type: "create", sessionPath: fixture.parentSessionFile });
+			const registryPath = join(fixture.parentArtifactDir, "rlm-subagents.jsonl");
+			const original = JSON.parse(readFileSync(registryPath, "utf8")) as Record<string, unknown>;
+			const oldSessionId = original.sessionId as string;
+			const replacementSessionId = "replacement-session-id";
+			const replacementEntries = readFileSync(fixture.childSessionFile, "utf8").split(/\r?\n/u);
+			const replacementHeader = JSON.parse(replacementEntries[0]!) as Record<string, unknown>;
+			replacementHeader.id = replacementSessionId;
+			replacementEntries[0] = JSON.stringify(replacementHeader);
+			writeFileSync(fixture.childSessionFile, replacementEntries.join("\n"));
+			writeFileSync(
+				registryPath,
+				`${JSON.stringify(original)}\n${JSON.stringify({
+					...original,
+					sessionId: replacementSessionId,
+					updatedAt: "2026-01-01T00:00:02.000Z",
+				})}\n`,
+			);
+			const host = internals.createSubagentRuntimeHost(parent);
+			const oldAuthority = {
+				childId: fixture.childId,
+				sessionDir: fixture.childSessionDir,
+				sessionFile: fixture.childSessionFile,
+				sessionId: oldSessionId,
+				generation: 1,
+				assertCurrent: () => {},
+			};
+			await expect(host.deleteRlmSubagentRuntime(fixture.childId, undefined, oldAuthority)).rejects.toMatchObject({
+				name: "RlmSubagentHostDeletionError",
+				phase: "precommit",
+			});
+			expect(readFileSync(registryPath, "utf8")).not.toContain('"status":"deleted"');
+
+			let cleanupAttempts = 0;
+			const cleanup = vi.spyOn(internals, "cancelScheduledJobsForSessionFile").mockImplementation(() => {
+				if (++cleanupAttempts === 1) throw new Error("scheduler cleanup failed once");
+			});
+			const currentAuthority = {
+				...oldAuthority,
+				sessionId: replacementSessionId,
+				generation: 2,
+			};
+			const replacement = await internals.createRuntime({
+				type: "create",
+				sessionPath: fixture.childSessionFile,
+			});
+			const close = vi.spyOn(internals, "closeSession");
+			await expect(
+				host.deleteRlmSubagentRuntime(fixture.childId, replacement.runtime.session, currentAuthority),
+			).rejects.toMatchObject({
+				name: "RlmSubagentHostDeletionError",
+				phase: "tombstoned",
+			});
+			expect(close).toHaveBeenCalledOnce();
+			expect(readFileSync(registryPath, "utf8").match(/"status":"deleted"/g)).toHaveLength(1);
+			// The coordinator retains the session object after postcommit failure, but
+			// daemon state is already absent. Retry only the remaining scheduler work.
+			await expect(
+				host.deleteRlmSubagentRuntime(fixture.childId, replacement.runtime.session, currentAuthority),
+			).resolves.toEqual({ deletionDurability: "tombstoned" });
+			expect(close).toHaveBeenCalledOnce();
+			expect(cleanup).toHaveBeenCalledTimes(2);
+			expect(readFileSync(registryPath, "utf8").match(/"status":"deleted"/g)).toHaveLength(1);
+		} finally {
+			rmSync(tempDir, { recursive: true, force: true });
+		}
+	});
+
+	it("honors daemon deletion authority on both sides of the append boundary", async () => {
+		const beforeTempDir = mkdtempSync(join(tmpdir(), "prime-agent-daemon-delete-before-append-"));
+		const afterTempDir = mkdtempSync(join(tmpdir(), "prime-agent-daemon-delete-after-append-"));
+		try {
+			const before = makePersistedRlmDaemonFixture(beforeTempDir);
+			const beforeInternals = before.daemon as unknown as {
+				createRuntime(command: Extract<DaemonCommand, { type: "create" }>): Promise<ActiveSessionState>;
+				createSubagentRuntimeHost(parent: ActiveSessionState): SubagentRuntimeHost;
+				sessions: Map<string, ActiveSessionState>;
+			};
+			const beforeParent = await beforeInternals.createRuntime({
+				type: "create",
+				sessionPath: before.parentSessionFile,
+			});
+			const beforeChild = await beforeInternals.createRuntime({
+				type: "create",
+				sessionPath: before.childSessionFile,
+			});
+			const beforeRegistryPath = join(before.parentArtifactDir, "rlm-subagents.jsonl");
+			const beforeRegistry = readFileSync(beforeRegistryPath, "utf8");
+			const revokedBeforeAppend = new Error("host request authority was revoked");
+			let beforeBoundaryChecks = 0;
+			await expect(
+				beforeInternals
+					.createSubagentRuntimeHost(beforeParent)
+					.deleteRlmSubagentRuntime(before.childId, beforeChild.runtime.session, {
+						childId: before.childId,
+						sessionDir: before.childSessionDir,
+						sessionFile: before.childSessionFile,
+						sessionId: beforeChild.runtime.session.sessionId,
+						generation: 1,
+						assertCurrent: () => {
+							if (++beforeBoundaryChecks === 2) throw revokedBeforeAppend;
+						},
+					}),
+			).rejects.toMatchObject({
+				name: "RlmSubagentHostDeletionError",
+				phase: "precommit",
+				cause: revokedBeforeAppend,
+			});
+			expect(readFileSync(beforeRegistryPath, "utf8")).toBe(beforeRegistry);
+			expect(beforeInternals.sessions.get(beforeChild.activeSessionId)).toBe(beforeChild);
+
+			const after = makePersistedRlmDaemonFixture(afterTempDir);
+			const afterInternals = after.daemon as unknown as {
+				createRuntime(command: Extract<DaemonCommand, { type: "create" }>): Promise<ActiveSessionState>;
+				createSubagentRuntimeHost(parent: ActiveSessionState): SubagentRuntimeHost;
+				appendRlmSubagentRegistryEntry(parent: ActiveSessionState, entry: { status: string }): boolean;
+				sessions: Map<string, ActiveSessionState>;
+			};
+			const afterParent = await afterInternals.createRuntime({
+				type: "create",
+				sessionPath: after.parentSessionFile,
+			});
+			const afterChild = await afterInternals.createRuntime({ type: "create", sessionPath: after.childSessionFile });
+			const afterAbort = new AbortController();
+			const appendEntry = afterInternals.appendRlmSubagentRegistryEntry;
+			vi.spyOn(afterInternals, "appendRlmSubagentRegistryEntry").mockImplementation((parentState, entry) => {
+				const result = appendEntry.call(afterInternals, parentState, entry);
+				afterAbort.abort();
+				return result;
+			});
+			await expect(
+				afterInternals
+					.createSubagentRuntimeHost(afterParent)
+					.deleteRlmSubagentRuntime(after.childId, afterChild.runtime.session, {
+						childId: after.childId,
+						sessionDir: after.childSessionDir,
+						sessionFile: after.childSessionFile,
+						sessionId: afterChild.runtime.session.sessionId,
+						generation: 1,
+						assertCurrent: () => {
+							if (afterAbort.signal.aborted) throw new Error("host request authority was revoked");
+						},
+					}),
+			).resolves.toEqual({ deletionDurability: "tombstoned" });
+			expect(readFileSync(join(after.parentArtifactDir, "rlm-subagents.jsonl"), "utf8")).toContain(
+				'"status":"deleted"',
+			);
+			expect(afterInternals.sessions.has(afterChild.activeSessionId)).toBe(false);
+		} finally {
+			rmSync(beforeTempDir, { recursive: true, force: true });
+			rmSync(afterTempDir, { recursive: true, force: true });
+		}
 	});
 
 	it("persists a real child completion for passive discovery, roster, and listing", async () => {
@@ -1143,7 +1755,7 @@ describe("daemon mode helpers", () => {
 		}
 	});
 
-	it("closes the exact parent-scoped daemon runtime when a retained subagent is deleted", async () => {
+	it("rejects stale or missing daemon runtime objects without destructive authority", async () => {
 		const daemon = new AgentDaemon("/tmp/prime-agent-test.sock", {
 			defaultSessionConfig: { agentDir: "/tmp/prime-agent-test-agent", cwd: "/tmp" },
 			createRuntime: async () => {
@@ -1153,9 +1765,7 @@ describe("daemon mode helpers", () => {
 		const parentState = makeState("parent");
 		parentState.runtime = {
 			...parentState.runtime,
-			session: {
-				sessionManager: { getSessionArtifactDir: () => undefined },
-			},
+			session: { sessionManager: { getSessionArtifactDir: () => undefined } },
 		} as ActiveSessionState["runtime"];
 		const childState = makeState("child", parentState.activeSessionId);
 		const foreignChildState = makeState("foreign-child", "other-parent");
@@ -1179,31 +1789,32 @@ describe("daemon mode helpers", () => {
 		const internals = daemon as unknown as {
 			sessions: Map<string, ActiveSessionState>;
 			closeSession: typeof closeSession;
-			createSubagentRuntimeHost(parent: ActiveSessionState): {
-				deleteRlmSubagentRuntime(childId: string, session: ActiveSessionState["runtime"]["session"]): Promise<void>;
-			};
+			createSubagentRuntimeHost(parent: ActiveSessionState): SubagentRuntimeHost;
 		};
 		internals.sessions.set(childState.activeSessionId, childState);
 		internals.sessions.set(foreignChildState.activeSessionId, foreignChildState);
 		internals.closeSession = closeSession;
-
+		const host = internals.createSubagentRuntimeHost(parentState);
 		const staleParentReference = {
 			disposeAsync: vi.fn(async () => {}),
 		} as unknown as ActiveSessionState["runtime"]["session"];
-		const host = internals.createSubagentRuntimeHost(parentState);
-		await host.deleteRlmSubagentRuntime("child-1", staleParentReference);
 
-		expect(closeSession).toHaveBeenCalledOnce();
-		expect(closeSession).toHaveBeenCalledWith(childState, "killed", false);
-		expect(closeSession).not.toHaveBeenCalledWith(foreignChildState, expect.anything());
+		await expect(host.deleteRlmSubagentRuntime("child-1", staleParentReference)).rejects.toMatchObject({
+			name: "RlmSubagentHostDeletionError",
+			phase: "precommit",
+		});
+		expect(closeSession).not.toHaveBeenCalled();
 		expect(childSession.disposeAsync).not.toHaveBeenCalled();
-		expect(staleParentReference.disposeAsync).toHaveBeenCalledOnce();
+		expect(staleParentReference.disposeAsync).not.toHaveBeenCalled();
 
 		const missingSession = {
 			disposeAsync: vi.fn(async () => {}),
 		} as unknown as ActiveSessionState["runtime"]["session"];
-		await host.deleteRlmSubagentRuntime("missing-child", missingSession);
-		expect(missingSession.disposeAsync).toHaveBeenCalledOnce();
+		await expect(host.deleteRlmSubagentRuntime("missing-child", missingSession)).rejects.toMatchObject({
+			name: "RlmSubagentHostDeletionError",
+			phase: "precommit",
+		});
+		expect(missingSession.disposeAsync).not.toHaveBeenCalled();
 	});
 
 	it("cancels child jobs when deletion joins an in-flight passivation close", async () => {
@@ -5137,6 +5748,7 @@ describe("daemon mode helpers", () => {
 					sessionName: "heartbeat-child",
 					sessionDir: childSessionDir,
 					sessionFile: childSessionFile,
+					sessionId: childManager.getSessionId(),
 					parentSessionId: parentManager.getSessionId(),
 					parentSessionFile,
 					rlmDepth: 1,
@@ -5692,6 +6304,7 @@ describe("daemon mode helpers", () => {
 					sessionName: "cycle-to-root",
 					sessionDir: join(tempDir, "sessions"),
 					sessionFile: fixture.parentSessionFile,
+					sessionId: fixture.parentSessionId,
 					parentSessionId: childInfo.id,
 					parentSessionFile: fixture.childSessionFile,
 					status: "completed",
@@ -5920,6 +6533,7 @@ describe("daemon mode helpers", () => {
 					sessionName: "spawn-worker",
 					sessionDir: siblingSessionDir,
 					sessionFile: siblingSessionFile,
+					sessionId: siblingManager.getSessionId(),
 					parentSessionId: fixture.parentSessionId,
 					parentSessionFile: fixture.parentSessionFile,
 					status: "completed",
@@ -7526,13 +8140,23 @@ describe("daemon mode helpers", () => {
 			};
 			parentSession.deleteInactiveRlmSubagent = async (childId) => {
 				if (childId !== fixture.childId) return "not_found";
+				const persisted = JSON.parse(
+					readFileSync(join(fixture.parentArtifactDir, "rlm-subagents.jsonl"), "utf8"),
+				) as { sessionId: string };
 				await (
 					fixture.daemon as unknown as {
 						createSubagentRuntimeHost(parent: ActiveSessionState): SubagentRuntimeHost;
 					}
 				)
 					.createSubagentRuntimeHost(parentState)
-					.deleteRlmSubagentRuntime(childId);
+					.deleteRlmSubagentRuntime(childId, undefined, {
+						childId,
+						sessionDir: fixture.childSessionDir,
+						sessionFile: fixture.childSessionFile,
+						sessionId: persisted.sessionId,
+						generation: 1,
+						assertCurrent: () => {},
+					});
 				return "deleted";
 			};
 			const client = makeClient("client-1", parentState.activeSessionId);
@@ -10318,6 +10942,7 @@ function makePersistedRlmDaemonFixture(
 			sessionName: "nested-worker",
 			sessionDir: grandchildSessionDir,
 			sessionFile: grandchildSessionFile,
+			sessionId: grandchildManager.getSessionId(),
 			parentSessionId: childManager.getSessionId(),
 			parentSessionFile: childSessionFile,
 			rlmDepth: 2,
@@ -10337,6 +10962,7 @@ function makePersistedRlmDaemonFixture(
 			sessionName: "spawn-worker",
 			sessionDir: childSessionDir,
 			sessionFile: childSessionFile,
+			sessionId: childManager.getSessionId(),
 			parentSessionId: parentManager.getSessionId(),
 			parentSessionFile,
 			rlmDepth: 1,

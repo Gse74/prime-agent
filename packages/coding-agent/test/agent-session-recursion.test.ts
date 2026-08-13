@@ -29,6 +29,7 @@ import {
 	createDefaultRlmSubagentSessionName,
 	createRlmDeleteSubagentHostHandler,
 	createRlmRunHostHandler,
+	RlmSubagentHostDeletionError,
 	type SubagentRuntimeHost,
 } from "../src/core/rlm-runtime.js";
 import { SessionManager } from "../src/core/session-manager.js";
@@ -134,6 +135,11 @@ interface InspectableRlmSession {
 		}
 	>;
 	_rlmChildCleanupFailures: Map<string, Awaited<ReturnType<AgentSession["listRlmSubagents"]>>["subagents"][number]>;
+	_rlmChildDeletionQuarantines: Map<
+		string,
+		Awaited<ReturnType<AgentSession["listRlmSubagents"]>>["subagents"][number]
+	>;
+	_deletedRlmChildIds: Set<string>;
 	_rlmChildSessions: Map<string, AgentSession>;
 	_rlmChildUnsubscribes: Map<string, () => void>;
 	_createKernelHostHandlers(): HostRequestHandlers;
@@ -255,6 +261,7 @@ describe("AgentSession rlm recursion", () => {
 	});
 
 	afterEach(() => {
+		vi.unstubAllEnvs();
 		session?.dispose();
 		session = undefined;
 		rmSync(tempDir, { recursive: true, force: true });
@@ -620,9 +627,10 @@ describe("AgentSession rlm recursion", () => {
 		const deleteRuntime = vi.fn(async (_childId: string, session: AgentSession) => {
 			deleteAttempts++;
 			if (deleteAttempts === 1) {
-				throw new Error("retained close failed");
+				throw new RlmSubagentHostDeletionError("tombstoned", new Error("retained close failed"));
 			}
 			await session.disposeAsync();
+			return { deletionDurability: "absent" as const };
 		});
 		const settingsManager = SettingsManager.create(tempDir, tempDir);
 		settingsManager.applyOverrides({ compaction: { keepRecentTokens: 1 } });
@@ -650,7 +658,11 @@ describe("AgentSession rlm recursion", () => {
 		root.sessionManager.appendMessage(assistantMessage("history response"));
 		expect(root.registerRlmChildSession(childId, child)).toBe(true);
 
-		await expect(root.deleteRlmSubagent("retained-retry-worker")).rejects.toThrow("retained close failed");
+		await expect(root.deleteRlmSubagent("retained-retry-worker")).rejects.toMatchObject({
+			name: "RlmSubagentHostDeletionError",
+			phase: "tombstoned",
+			cause: expect.objectContaining({ message: "retained close failed" }),
+		});
 		const internals = root as unknown as InspectableRlmSession;
 		expect(internals._rlmChildCleanupFailures.size).toBe(1);
 
@@ -670,7 +682,7 @@ describe("AgentSession rlm recursion", () => {
 		const root = createSession({
 			subagentRuntimeHost: {
 				createRlmSubagentRuntime: async () => ({ session: hostedChild }),
-				deleteRlmSubagentRuntime: async () => {},
+				deleteRlmSubagentRuntime: async () => ({ deletionDurability: "absent" as const }),
 			},
 		});
 
@@ -810,7 +822,10 @@ describe("AgentSession rlm recursion", () => {
 					options.onSessionPublished?.(child);
 					return { session: child };
 				},
-				deleteRlmSubagentRuntime: async (_id, child) => child?.disposeAsync(),
+				deleteRlmSubagentRuntime: async (_id, child) => {
+					await child?.disposeAsync();
+					return { deletionDurability: "absent" as const };
+				},
 			},
 		});
 		const spawned = await root.runRlmChild("pending task", { name: "pending-child" });
@@ -867,7 +882,10 @@ describe("AgentSession rlm recursion", () => {
 			},
 			subagentRuntimeHost: {
 				createRlmSubagentRuntime: async () => ({ session: child }),
-				deleteRlmSubagentRuntime: async (_id, session) => session?.disposeAsync(),
+				deleteRlmSubagentRuntime: async (_id, session) => {
+					await session?.disposeAsync();
+					return { deletionDurability: "absent" as const };
+				},
 			},
 		});
 		const promptInjectedMessage = vi.fn(async () => terminalInjectionGate);
@@ -913,7 +931,7 @@ describe("AgentSession rlm recursion", () => {
 			},
 			subagentRuntimeHost: {
 				createRlmSubagentRuntime: () => startupGate,
-				deleteRlmSubagentRuntime: async () => {},
+				deleteRlmSubagentRuntime: async () => ({ deletionDurability: "absent" as const }),
 			},
 		});
 		const spawned = await root.runRlmChild("pending task", { name: "failing-child" });
@@ -964,7 +982,7 @@ describe("AgentSession rlm recursion", () => {
 				createRlmSubagentRuntime: async () => {
 					throw new Error("child startup failed");
 				},
-				deleteRlmSubagentRuntime: async () => {},
+				deleteRlmSubagentRuntime: async () => ({ deletionDurability: "absent" as const }),
 			},
 		});
 		const promptInjectedMessage = vi.fn(async () => failureInjectionGate);
@@ -1017,7 +1035,10 @@ describe("AgentSession rlm recursion", () => {
 					await runtimeCreationGate;
 					return { session: hostedChild };
 				},
-				deleteRlmSubagentRuntime: async (_id, child) => child?.disposeAsync(),
+				deleteRlmSubagentRuntime: async (_id, child) => {
+					await child?.disposeAsync();
+					return { deletionDurability: "absent" as const };
+				},
 			},
 		});
 		await root.runRlmChild("blocked startup", { name: "deleted-child" });
@@ -1193,7 +1214,7 @@ describe("AgentSession rlm recursion", () => {
 				createRlmSubagentRuntime: async () => {
 					throw new Error("kernel startup failed");
 				},
-				deleteRlmSubagentRuntime: async () => {},
+				deleteRlmSubagentRuntime: async () => ({ deletionDurability: "absent" as const }),
 			},
 		});
 
@@ -1309,7 +1330,7 @@ describe("AgentSession rlm recursion", () => {
 		const root = createSession({
 			subagentRuntimeHost: {
 				createRlmSubagentRuntime: async () => ({ session: child }),
-				deleteRlmSubagentRuntime: async () => {},
+				deleteRlmSubagentRuntime: async () => ({ deletionDurability: "absent" as const }),
 			},
 		});
 
@@ -1340,7 +1361,10 @@ describe("AgentSession rlm recursion", () => {
 					await runtimeCreationGate;
 					return { session: child };
 				},
-				deleteRlmSubagentRuntime: async (_id, session) => session?.disposeAsync(),
+				deleteRlmSubagentRuntime: async (_id, session) => {
+					await session?.disposeAsync();
+					return { deletionDurability: "absent" as const };
+				},
 			},
 		});
 
@@ -1362,7 +1386,7 @@ describe("AgentSession rlm recursion", () => {
 				createRlmSubagentRuntime: async () => {
 					throw new Error("kernel startup failed");
 				},
-				deleteRlmSubagentRuntime: async () => {},
+				deleteRlmSubagentRuntime: async () => ({ deletionDurability: "absent" as const }),
 			},
 		});
 		const spawned = await root.runRlmChild("start failing child", { name: "reusable-worker" });
@@ -1383,12 +1407,12 @@ describe("AgentSession rlm recursion", () => {
 	it("releases a hosted child when its initial task fails", async () => {
 		const child = createSession({ rlmSessionDir: join(tempDir, "host-error-child") });
 		vi.spyOn(child, "promptAndWait").mockRejectedValue(new Error("child prompt failed"));
-		const releaseRlmSubagentRuntime = vi.fn(async () => {});
+		const releaseRlmSubagentRuntime = vi.fn(async () => ({ deletionDurability: "unknown" as const }));
 		const root = createSession({
 			subagentRuntimeHost: {
 				createRlmSubagentRuntime: async () => ({ session: child }),
 				releaseRlmSubagentRuntime,
-				deleteRlmSubagentRuntime: async () => {},
+				deleteRlmSubagentRuntime: async () => ({ deletionDurability: "absent" as const }),
 			},
 		});
 
@@ -1398,6 +1422,7 @@ describe("AgentSession rlm recursion", () => {
 				expect.objectContaining({ session: child }),
 				expect.objectContaining({ id: spawned.rlm_child_id }),
 				"error",
+				expect.objectContaining({ childId: spawned.rlm_child_id }),
 			);
 		});
 	});
@@ -1409,7 +1434,10 @@ describe("AgentSession rlm recursion", () => {
 			subagentRuntimeHost: {
 				createRlmSubagentRuntime: async () => ({ session: child }),
 				completeRlmSubagentRuntime,
-				deleteRlmSubagentRuntime: async (_id, session) => session?.disposeAsync(),
+				deleteRlmSubagentRuntime: async (_id, session) => {
+					await session?.disposeAsync();
+					return { deletionDurability: "absent" as const };
+				},
 			},
 		});
 
@@ -1514,6 +1542,7 @@ describe("AgentSession rlm recursion", () => {
 					rlm_child_id: daemonChildId,
 					active_session_id: "child-active",
 					session_id: "child-session",
+					session_file: root.getRlmChildSession(daemonChildId)?.sessionFile,
 					session_name: expectedSessionName,
 					session_dir: result.session_dir,
 					status: "completed",
@@ -1557,7 +1586,7 @@ describe("AgentSession rlm recursion", () => {
 	});
 
 	it("lists passive daemon children using their nonresident registry outcomes", async () => {
-		const deleteRlmSubagentRuntime = vi.fn(async () => {});
+		const deleteRlmSubagentRuntime = vi.fn(async () => ({ deletionDurability: "absent" as const }));
 		const root = createSession({
 			agentMessageController: {
 				listAgents: () => ({
@@ -1613,7 +1642,11 @@ describe("AgentSession rlm recursion", () => {
 
 		expect(await root.listRlmSubagents()).toEqual({ subagents: expected });
 		await expect(root.deleteRlmSubagent("finished-worker")).resolves.toEqual({ subagent: expected[1] });
-		expect(deleteRlmSubagentRuntime).toHaveBeenCalledWith("finished-child", undefined);
+		expect(deleteRlmSubagentRuntime).toHaveBeenCalledWith(
+			"finished-child",
+			undefined,
+			expect.objectContaining({ childId: "finished-child", sessionDir: expected[1].session_dir }),
+		);
 		expect(await root.listRlmSubagents()).toEqual({ subagents: [expected[0]] });
 	});
 
@@ -1622,7 +1655,7 @@ describe("AgentSession rlm recursion", () => {
 		const listingGate = new Promise<void>((resolve) => {
 			releaseListing = resolve;
 		});
-		const deleteRlmSubagentRuntime = vi.fn(async () => {});
+		const deleteRlmSubagentRuntime = vi.fn(async () => ({ deletionDurability: "absent" as const }));
 		const root = createSession({
 			agentMessageController: {
 				listAgents: async () => {
@@ -1768,6 +1801,7 @@ describe("AgentSession rlm recursion", () => {
 					rlm_child_id: rootRun.id,
 					active_session_id: "running-active",
 					session_id: rootRun.session.sessionId,
+					session_file: rootRun.session.sessionFile,
 					session_name: createDefaultRlmSubagentSessionName("slow shard", rootRun.id),
 					session_dir: rootRun.sessionDir,
 					status: "running",
@@ -2297,6 +2331,7 @@ describe("AgentSession rlm recursion", () => {
 				createRlmSubagentRuntime: async () => ({ session: child }),
 				deleteRlmSubagentRuntime: async () => {
 					await child.disposeAsync();
+					return { deletionDurability: "absent" as const };
 				},
 			},
 		});
@@ -2407,7 +2442,7 @@ describe("AgentSession rlm recursion", () => {
 	it("reports a shared running outcome to concurrent inactive-delete callers", async () => {
 		let runningChecks = 0;
 		const isExternallyRunning = () => ++runningChecks >= 5;
-		const deleteRuntime = vi.fn(async () => {});
+		const deleteRuntime = vi.fn(async () => ({ deletionDurability: "absent" as const }));
 		const root = createSession({
 			agentMessageController: {
 				listAgents: () => ({
@@ -2463,13 +2498,14 @@ describe("AgentSession rlm recursion", () => {
 				return stream;
 			},
 		});
-		const deleteRuntime = vi.fn(async () => {});
+		const deleteRuntime = vi.fn(async () => ({ deletionDurability: "absent" as const }));
 		const root = createSession({
 			subagentRuntimeHost: {
 				createRlmSubagentRuntime: async () => ({ session: retainedChild }),
 				deleteRlmSubagentRuntime: deleteRuntime,
 				releaseRlmSubagentRuntime: async (runtime, options) => {
 					options.parentSession.registerRlmChildSession(options.id, runtime.session);
+					return { deletionDurability: "tombstoned" };
 				},
 			},
 		});
@@ -2486,20 +2522,24 @@ describe("AgentSession rlm recursion", () => {
 			() => (root as unknown as InspectableRlmSession)._activeRlmChildRuns.get(childId)?.status !== "running",
 		);
 		await expect(root.deleteInactiveRlmSubagent(childId)).resolves.toBe("deleted");
-		expect(deleteRuntime).toHaveBeenCalledWith(childId, retainedChild);
+		expect(deleteRuntime).toHaveBeenCalledWith(
+			childId,
+			retainedChild,
+			expect.objectContaining({ childId, sessionDir: join(tempDir, "retained-child") }),
+		);
 		await expect(root.deleteInactiveRlmSubagent("unknown-child")).resolves.toBe("not_found");
 	});
 
 	it("releases a hosted child when completion persistence fails", async () => {
 		const child = createSession({ rlmSessionDir: join(tempDir, "host-completion-failure-child") });
 		const disposeChild = vi.spyOn(child, "disposeAsync");
-		const releaseRlmSubagentRuntime = vi.fn(async () => {});
+		const releaseRlmSubagentRuntime = vi.fn(async () => ({ deletionDurability: "unknown" as const }));
 		const root = createSession({
 			subagentRuntimeHost: {
 				createRlmSubagentRuntime: async () => ({ session: child }),
 				completeRlmSubagentRuntime: () => false,
 				releaseRlmSubagentRuntime,
-				deleteRlmSubagentRuntime: async () => {},
+				deleteRlmSubagentRuntime: async () => ({ deletionDurability: "absent" as const }),
 			},
 		});
 
@@ -2509,11 +2549,117 @@ describe("AgentSession rlm recursion", () => {
 				expect.objectContaining({ session: child }),
 				expect.objectContaining({ id: spawned.rlm_child_id }),
 				"error",
+				expect.objectContaining({ childId: spawned.rlm_child_id }),
 			);
 		});
 		expect(disposeChild).not.toHaveBeenCalled();
 		expect((root as unknown as InspectableRlmSession)._activeRlmChildRuns.size).toBe(0);
 		expect(root.getRlmChildSession(spawned.rlm_child_id)).toBeUndefined();
+	});
+
+	it("routes completion-rejection finalization through the active deletion coordinator exactly once", async () => {
+		let finishChild!: () => void;
+		const finishGate = new Promise<void>((resolve) => {
+			finishChild = resolve;
+		});
+		const child = createSession({
+			rlmSessionDir: join(tempDir, "completion-race-child"),
+			streamFn: (_model, context) => {
+				const stream = createAssistantMessageEventStream();
+				void finishGate.then(() =>
+					stream.push({
+						type: "done",
+						reason: "stop",
+						message: assistantMessage(`child answer: ${userText(context)}`),
+					}),
+				);
+				return stream;
+			},
+		});
+		let releaseDelete!: () => void;
+		const deleteGate = new Promise<void>((resolve) => {
+			releaseDelete = resolve;
+		});
+		const deleteRuntime = vi.fn(async (_id: string, childSession: AgentSession | undefined, authority) => {
+			if (!authority) throw new Error("missing deletion authority");
+			authority.assertCurrent();
+			await deleteGate;
+			authority.assertCurrent();
+			await childSession?.disposeAsync();
+			return { deletionDurability: "absent" as const };
+		});
+		const releaseRuntime = vi.fn(async () => ({ deletionDurability: "unknown" as const }));
+		const root = createSession({
+			subagentRuntimeHost: {
+				createRlmSubagentRuntime: async () => ({ session: child }),
+				completeRlmSubagentRuntime: () => false,
+				releaseRlmSubagentRuntime: releaseRuntime,
+				deleteRlmSubagentRuntime: deleteRuntime,
+			},
+		});
+		const spawned = await root.runRlmChild("completion race", { name: "completion-race" });
+		const deletion = root.deleteRlmSubagent(spawned.rlm_child_id);
+		await waitFor(() => deleteRuntime.mock.calls.length === 1);
+		finishChild();
+		await Promise.resolve();
+		releaseDelete();
+		await expect(deletion).resolves.toMatchObject({ subagent: { rlm_child_id: spawned.rlm_child_id } });
+		const internals = root as unknown as InspectableRlmSession;
+		await waitFor(() => internals._activeRlmChildRuns.size === 0);
+		expect(deleteRuntime).toHaveBeenCalledOnce();
+		expect(releaseRuntime).not.toHaveBeenCalled();
+	});
+
+	it("joins a close-failure finalizer to the explicit deletion coordinator exactly once", async () => {
+		let failChild!: () => void;
+		const failGate = new Promise<void>((resolve) => {
+			failChild = resolve;
+		});
+		const child = createSession({
+			rlmSessionDir: join(tempDir, "error-finalizer-race-child"),
+			streamFn: () => {
+				const stream = createAssistantMessageEventStream();
+				void failGate.then(() =>
+					stream.push({
+						type: "error",
+						reason: "error",
+						error: { ...assistantMessage("child failure"), stopReason: "error" },
+					}),
+				);
+				return stream;
+			},
+		});
+		let releaseDelete!: () => void;
+		const deleteGate = new Promise<void>((resolve) => {
+			releaseDelete = resolve;
+		});
+		const deleteRuntime = vi.fn(async (_id: string, childSession: AgentSession | undefined, authority) => {
+			if (!authority) throw new Error("missing deletion authority");
+			authority.assertCurrent();
+			await deleteGate;
+			authority.assertCurrent();
+			await childSession?.disposeAsync();
+			return { deletionDurability: "absent" as const };
+		});
+		const releaseRuntime = vi.fn(async () => ({ deletionDurability: "unknown" as const }));
+		const root = createSession({
+			subagentRuntimeHost: {
+				createRlmSubagentRuntime: async () => ({ session: child }),
+				releaseRlmSubagentRuntime: releaseRuntime,
+				deleteRlmSubagentRuntime: deleteRuntime,
+			},
+		});
+		const spawned = await root.runRlmChild("error finalizer race", { name: "error-finalizer-race" });
+		const deletion = root.deleteRlmSubagent(spawned.rlm_child_id);
+		await waitFor(() => deleteRuntime.mock.calls.length === 1);
+		failChild();
+		await Promise.resolve();
+		releaseDelete();
+		await expect(deletion).resolves.toMatchObject({ subagent: { rlm_child_id: spawned.rlm_child_id } });
+		const internals = root as unknown as InspectableRlmSession;
+		await waitFor(() => internals._activeRlmChildRuns.size === 0);
+		expect(deleteRuntime).toHaveBeenCalledOnce();
+		expect(releaseRuntime).not.toHaveBeenCalled();
 	});
 
 	it("does not let completion retention resurrect a child being deleted", async () => {
@@ -2554,15 +2700,21 @@ describe("AgentSession rlm recursion", () => {
 			subagentRuntimeHost: {
 				createRlmSubagentRuntime: async () => ({ session: hostedChild }),
 				deleteRlmSubagentRuntime: async (_id, session) => {
-					if (++deleteAttempts === 1) throw new Error("first close failed");
+					if (++deleteAttempts === 1)
+						throw new RlmSubagentHostDeletionError("tombstoned", new Error("first close failed"));
 					await session?.disposeAsync();
+					return { deletionDurability: "absent" as const };
 				},
 			},
 		});
 
 		await root.runRlmChild("slow retry shard", { name: "retry-worker" });
 		await waitFor(() => childStarted);
-		await expect(root.deleteRlmSubagent("retry-worker")).rejects.toThrow("first close failed");
+		await expect(root.deleteRlmSubagent("retry-worker")).rejects.toMatchObject({
+			name: "RlmSubagentHostDeletionError",
+			phase: "tombstoned",
+			cause: expect.objectContaining({ message: "first close failed" }),
+		});
 		const internals = root as unknown as InspectableRlmSession;
 		expect(internals._rlmChildCleanupFailures.size).toBe(1);
 		releaseChild();
@@ -2579,24 +2731,45 @@ describe("AgentSession rlm recursion", () => {
 	it("keeps failed closure retryable without hanging or late resurrection", async () => {
 		const child = createSession({ rlmSessionDir: join(tempDir, "retry-child") });
 		child.setSessionName("release-worker");
-		let attempts = 0;
+		const childId = "retry-child";
+		const suppliedSessions: Array<AgentSession | undefined> = [];
+		const authorities: Array<{ sessionFile?: string; sessionId?: string }> = [];
+		let tombstones = 0;
+		let schedulerAttempts = 0;
 		const root = createSession({
 			subagentRuntimeHost: {
 				createRlmSubagentRuntime: async () => ({ session: child }),
-				deleteRlmSubagentRuntime: async (_id, session) => {
-					if (++attempts === 1) throw new Error("close failed");
-					await session?.disposeAsync();
+				deleteRlmSubagentRuntime: async (_id, suppliedSession, authority) => {
+					suppliedSessions.push(suppliedSession);
+					authorities.push({ sessionFile: authority?.sessionFile, sessionId: authority?.sessionId });
+					if (tombstones === 0) tombstones++;
+					if (++schedulerAttempts === 1) {
+						throw new RlmSubagentHostDeletionError("tombstoned", new Error("close failed"));
+					}
+					await suppliedSession?.disposeAsync();
+					return { deletionDurability: "tombstoned" };
 				},
 			},
 		});
-		expect(root.registerRlmChildSession("retry-child", child)).toBe(true);
+		expect(root.registerRlmChildSession(childId, child)).toBe(true);
 		await expect(root.deleteRlmSubagent("release-worker")).rejects.toThrow("close failed");
 		expect(await root.listRlmSubagents()).toEqual({ subagents: [] });
-		expect((root as unknown as InspectableRlmSession)._rlmChildCleanupFailures.size).toBe(1);
+		const internals = root as unknown as InspectableRlmSession;
+		expect(internals._rlmChildCleanupFailures.size).toBe(1);
+		expect(internals._rlmChildSessions.get(childId)).toBe(child);
+
 		await expect(root.deleteRlmSubagent("release-worker")).resolves.toMatchObject({
-			subagent: { rlm_child_id: "retry-child" },
+			subagent: { rlm_child_id: childId },
 		});
-		expect((root as unknown as InspectableRlmSession)._rlmChildCleanupFailures.size).toBe(0);
+		expect(suppliedSessions).toEqual([child, child]);
+		expect(authorities).toEqual([
+			{ sessionFile: child.sessionFile, sessionId: child.sessionId },
+			{ sessionFile: child.sessionFile, sessionId: child.sessionId },
+		]);
+		expect(tombstones).toBe(1);
+		expect(schedulerAttempts).toBe(2);
+		expect(internals._rlmChildSessions.has(childId)).toBe(false);
+		expect(internals._rlmChildCleanupFailures.size).toBe(0);
 	});
 
 	it("does not restore failed delete retry state after parent teardown", async () => {
@@ -2671,7 +2844,10 @@ describe("AgentSession rlm recursion", () => {
 					await runtimeCreationGate;
 					return { session: hostedChild };
 				},
-				deleteRlmSubagentRuntime: async (_id, child) => child?.disposeAsync(),
+				deleteRlmSubagentRuntime: async (_id, child) => {
+					await child?.disposeAsync();
+					return { deletionDurability: "absent" as const };
+				},
 			},
 		});
 		await root.runRlmChild("blocked before runtime creation", { name: "reserved-worker" });
@@ -2699,6 +2875,7 @@ describe("AgentSession rlm recursion", () => {
 		const hostedChild = createSession();
 		const deleteRuntime = vi.fn(async () => {
 			await hostedChild.disposeAsync();
+			return { deletionDurability: "absent" as const };
 		});
 		const root = createSession({
 			subagentRuntimeHost: {
@@ -2737,9 +2914,10 @@ describe("AgentSession rlm recursion", () => {
 		const deleteRuntime = vi.fn(async () => {
 			deleteAttempts++;
 			if (deleteAttempts === 1) {
-				throw new Error("fallback delete failed");
+				throw new RlmSubagentHostDeletionError("tombstoned", new Error("fallback delete failed"));
 			}
 			await hostedChild.disposeAsync();
+			return { deletionDurability: "absent" as const };
 		});
 		const releaseRuntime = vi.fn(async () => {
 			throw new Error("cancelled release failed");
@@ -2950,7 +3128,6 @@ describe("AgentSession rlm recursion", () => {
 
 		const admission = root.runRlmChild("revoked before admission", {}, undefined, {
 			signal: controller.signal,
-			isCurrent: () => !controller.signal.aborted,
 		});
 		await resolutionStartedGate;
 		controller.abort();
@@ -2983,7 +3160,6 @@ describe("AgentSession rlm recursion", () => {
 
 		const admission = root.runRlmChild("revoked during runtime admission", {}, undefined, {
 			signal: controller.signal,
-			isCurrent: () => !controller.signal.aborted,
 		});
 		await runtimeEnteredGate;
 		controller.abort();
@@ -3009,11 +3185,11 @@ describe("AgentSession rlm recursion", () => {
 		const manager = new KernelManager({
 			python: process.execPath,
 			hostHandlers: createTestHostHandlers({
-				"rlm.run": createRlmRunHostHandler(async ({ signal, isCurrent }) => {
+				"rlm.run": createRlmRunHostHandler(async ({ signal }) => {
 					handlerStarted();
 					await handlerGate;
-					sawAbortedSignal = signal.aborted && !isCurrent();
-					if (signal.aborted || !isCurrent()) throw new Error("host request authority was revoked");
+					sawAbortedSignal = signal.aborted;
+					if (signal.aborted) throw new Error("host request authority was revoked");
 					sideEffects++;
 					return { ok: true };
 				}),
@@ -3036,6 +3212,516 @@ describe("AgentSession rlm recursion", () => {
 			releaseHandler();
 			await manager.dispose();
 		}
+	});
+
+	it("cleans up a queued run when a subscriber revokes authority on the first child update", async () => {
+		const child = createSession();
+		const createRuntime = vi.fn(async () => ({ session: child }));
+		const root = createSession({
+			subagentRuntimeHost: {
+				createRlmSubagentRuntime: createRuntime,
+				deleteRlmSubagentRuntime: async (_childId, session) => {
+					await session?.disposeAsync();
+					return { deletionDurability: "absent" as const };
+				},
+			},
+		});
+		const controller = new AbortController();
+		root.subscribe((event) => {
+			if (event.type === "rlm_child_update" && event.child.status === "queued") {
+				controller.abort();
+			}
+		});
+
+		const admission = root.runRlmChild("revoked by queued-update subscriber", {}, undefined, {
+			signal: controller.signal,
+		});
+
+		await expect(admission).rejects.toThrow("host request authority was revoked");
+		const internals = root as unknown as InspectableRlmSession;
+		await waitFor(() => internals._activeRlmChildRuns.size === 0);
+		expect(createRuntime.mock.calls.length).toBe(0);
+		expect(await root.listRlmSubagents()).toEqual({ subagents: [] });
+		expect(root.messages.filter((message) => message.role === "custom")).toEqual([]);
+		const artifactDir = root.sessionManager.getSessionArtifactDir();
+		if (!artifactDir) throw new Error("Missing session artifact dir");
+		await waitFor(() => readdirSync(artifactDir).filter((name) => name.startsWith("sub-")).length === 0);
+		await child.disposeAsync();
+	});
+
+	it("quarantines unknown release durability through finalization and removes it only after a retry proves absence", async () => {
+		const controller = new AbortController();
+		const child = createSession();
+		const disposeChild = vi.spyOn(child, "disposeAsync");
+		const releaseStatuses: string[] = [];
+		let retryDurability: "unknown" | "absent" = "unknown";
+		const runtimeHost: SubagentRuntimeHost = {
+			createRlmSubagentRuntime: async (options) => {
+				controller.abort();
+				options.onSessionPublished?.(child);
+				return { session: child };
+			},
+			releaseRlmSubagentRuntime: async (runtime, _options, status) => {
+				releaseStatuses.push(status);
+				await runtime.session.disposeAsync();
+				return { deletionDurability: "unknown" };
+			},
+			resolveRlmSubagentDeletion: async () => retryDurability,
+			deleteRlmSubagentRuntime: async (_childId, session) => {
+				await session?.disposeAsync();
+				return { deletionDurability: "absent" as const };
+			},
+		};
+		const root = createSession({ subagentRuntimeHost: runtimeHost });
+
+		const admission = root.runRlmChild("revoked during late publication", {}, undefined, {
+			signal: controller.signal,
+		});
+
+		await expect(admission).rejects.toThrow("host request authority was revoked");
+		const internals = root as unknown as InspectableRlmSession;
+		await waitFor(() => internals._activeRlmChildRuns.size === 0);
+		expect(disposeChild).toHaveBeenCalledOnce();
+		expect(releaseStatuses).toEqual(["cancelled"]);
+		expect(await root.listRlmSubagents()).toEqual({ subagents: [] });
+		expect(root.messages.filter((message) => message.role === "custom")).toEqual([]);
+		expect(internals._rlmChildDeletionQuarantines).toHaveLength(1);
+		const artifactDir = root.sessionManager.getSessionArtifactDir();
+		if (!artifactDir) throw new Error("Missing session artifact dir");
+		expect(readdirSync(artifactDir).filter((name) => name.startsWith("sub-"))).toHaveLength(1);
+
+		const quarantinedChildId = [...internals._rlmChildDeletionQuarantines.keys()][0];
+		if (!quarantinedChildId) throw new Error("Missing deletion quarantine");
+		// The exact opaque id can retry cleanup even though the lease is omitted from
+		// every product-facing list and cannot be selected by its name or session id.
+		await expect(root.deleteRlmSubagent("revoked during late publication")).rejects.toThrow(
+			'No direct RLM subagent matches "revoked during late publication"',
+		);
+		await expect(root.deleteRlmSubagent(quarantinedChildId)).rejects.toThrow(
+			"RLM subagent deletion durability is still unknown",
+		);
+		expect(internals._rlmChildDeletionQuarantines).toHaveLength(1);
+		expect(internals._deletedRlmChildIds.has(quarantinedChildId)).toBe(false);
+		retryDurability = "absent";
+		await expect(root.deleteRlmSubagent(quarantinedChildId)).resolves.toMatchObject({
+			subagent: { rlm_child_id: quarantinedChildId },
+		});
+		expect(internals._rlmChildDeletionQuarantines).toHaveLength(0);
+		expect(readdirSync(artifactDir).filter((name) => name.startsWith("sub-"))).toHaveLength(0);
+	});
+
+	it("retains a precommit late-admission release for an exact-id tombstone-and-close retry", async () => {
+		const controller = new AbortController();
+		const child = createSession();
+		const disposeChild = vi.spyOn(child, "disposeAsync");
+		let releaseAttempts = 0;
+		const deleteRuntime = vi.fn(async (_childId: string, session?: AgentSession) => {
+			await session?.disposeAsync();
+			return { deletionDurability: "absent" as const };
+		});
+		const root = createSession({
+			subagentRuntimeHost: {
+				createRlmSubagentRuntime: async (options) => {
+					controller.abort();
+					options.onSessionPublished?.(child);
+					return { session: child };
+				},
+				releaseRlmSubagentRuntime: async () => {
+					releaseAttempts++;
+					throw new RlmSubagentHostDeletionError("precommit", new Error("registry write failed"));
+				},
+				resolveRlmSubagentDeletion: async () => "tombstoned",
+				deleteRlmSubagentRuntime: deleteRuntime,
+			},
+		});
+
+		await expect(
+			root.runRlmChild("precommit late publication", {}, undefined, { signal: controller.signal }),
+		).rejects.toThrow("host request authority was revoked");
+		const internals = root as unknown as InspectableRlmSession;
+		await waitFor(() => internals._activeRlmChildRuns.size === 0);
+		expect(releaseAttempts).toBe(1);
+		expect(disposeChild).not.toHaveBeenCalled();
+		expect(internals._rlmChildDeletionQuarantines).toHaveLength(1);
+		expect(internals._rlmChildSessions).toHaveLength(1);
+		expect(await root.listRlmSubagents()).toEqual({ subagents: [] });
+		const childId = [...internals._rlmChildDeletionQuarantines.keys()][0];
+		if (!childId) throw new Error("Missing deletion quarantine");
+
+		await expect(root.deleteRlmSubagent(childId)).resolves.toMatchObject({
+			subagent: { rlm_child_id: childId },
+		});
+		expect(deleteRuntime).toHaveBeenCalledOnce();
+		expect(disposeChild).toHaveBeenCalledOnce();
+		expect(internals._rlmChildDeletionQuarantines).toHaveLength(0);
+		expect(internals._rlmChildSessions).toHaveLength(0);
+	});
+
+	it("rejects a quarantine retry revoked after host durability resolves without mutating", async () => {
+		const admissionController = new AbortController();
+		const child = createSession();
+		let resolveStarted: () => void = () => {};
+		const resolutionStarted = new Promise<void>((resolve) => {
+			resolveStarted = resolve;
+		});
+		let releaseResolution: () => void = () => {};
+		const resolutionGate = new Promise<void>((resolve) => {
+			releaseResolution = resolve;
+		});
+		const root = createSession({
+			subagentRuntimeHost: {
+				createRlmSubagentRuntime: async (options) => {
+					admissionController.abort();
+					options.onSessionPublished?.(child);
+					return { session: child };
+				},
+				releaseRlmSubagentRuntime: async (runtime) => {
+					await runtime.session.disposeAsync();
+					return { deletionDurability: "unknown" };
+				},
+				resolveRlmSubagentDeletion: async () => {
+					resolveStarted();
+					await resolutionGate;
+					return "absent";
+				},
+				deleteRlmSubagentRuntime: async (_childId, session) => {
+					await session?.disposeAsync();
+					return { deletionDurability: "absent" as const };
+				},
+			},
+		});
+
+		await expect(
+			root.runRlmChild("late-revoked quarantine retry", {}, undefined, { signal: admissionController.signal }),
+		).rejects.toThrow("host request authority was revoked");
+		const internals = root as unknown as InspectableRlmSession;
+		await waitFor(() => internals._rlmChildDeletionQuarantines.size === 1);
+		const childId = [...internals._rlmChildDeletionQuarantines.keys()][0];
+		if (!childId) throw new Error("Missing deletion quarantine");
+		const artifactDir = root.sessionManager.getSessionArtifactDir();
+		if (!artifactDir) throw new Error("Missing session artifact dir");
+		const retryController = new AbortController();
+		const retry = root.deleteRlmSubagent(childId, retryController.signal);
+		await resolutionStarted;
+		retryController.abort();
+		releaseResolution();
+
+		await expect(retry).rejects.toThrow("host request authority was revoked");
+		expect(internals._rlmChildDeletionQuarantines.has(childId)).toBe(true);
+		expect(internals._deletedRlmChildIds.has(childId)).toBe(false);
+		expect(readdirSync(artifactDir).filter((name) => name.startsWith("sub-")).length).toBe(1);
+
+		await expect(root.deleteRlmSubagent(childId)).resolves.toMatchObject({
+			subagent: { rlm_child_id: childId },
+		});
+		expect(internals._rlmChildDeletionQuarantines.has(childId)).toBe(false);
+		expect(internals._deletedRlmChildIds.has(childId)).toBe(true);
+		expect(readdirSync(artifactDir).filter((name) => name.startsWith("sub-")).length).toBe(0);
+	});
+
+	it("discharges a quarantined tombstone without removing its retained artifact", async () => {
+		const admissionController = new AbortController();
+		const child = createSession();
+		const root = createSession({
+			subagentRuntimeHost: {
+				createRlmSubagentRuntime: async (options) => {
+					admissionController.abort();
+					options.onSessionPublished?.(child);
+					return { session: child };
+				},
+				releaseRlmSubagentRuntime: async (runtime) => {
+					await runtime.session.disposeAsync();
+					return { deletionDurability: "unknown" };
+				},
+				resolveRlmSubagentDeletion: async () => "tombstoned",
+				deleteRlmSubagentRuntime: async (_childId, session) => {
+					await session?.disposeAsync();
+					return { deletionDurability: "absent" as const };
+				},
+			},
+		});
+
+		await expect(
+			root.runRlmChild("tombstone quarantine retry", {}, undefined, { signal: admissionController.signal }),
+		).rejects.toThrow("host request authority was revoked");
+		const internals = root as unknown as InspectableRlmSession;
+		await waitFor(() => internals._rlmChildDeletionQuarantines.size === 1);
+		const childId = [...internals._rlmChildDeletionQuarantines.keys()][0];
+		if (!childId) throw new Error("Missing deletion quarantine");
+		const artifactDir = root.sessionManager.getSessionArtifactDir();
+		if (!artifactDir) throw new Error("Missing session artifact dir");
+
+		await expect(root.deleteRlmSubagent(childId)).resolves.toMatchObject({
+			subagent: { rlm_child_id: childId },
+		});
+		expect(internals._rlmChildDeletionQuarantines.has(childId)).toBe(false);
+		expect(internals._deletedRlmChildIds.has(childId)).toBe(true);
+		expect(readdirSync(artifactDir).filter((name) => name.startsWith("sub-")).length).toBe(1);
+	});
+
+	it("retains a host-owned runtime dir when revoked-spawn release is tombstoned", async () => {
+		const controller = new AbortController();
+		const child = createSession();
+		const root = createSession({
+			subagentRuntimeHost: {
+				createRlmSubagentRuntime: async (options) => {
+					controller.abort();
+					options.onSessionPublished?.(child);
+					return { session: child };
+				},
+				releaseRlmSubagentRuntime: async (runtime) => {
+					await runtime.session.disposeAsync();
+					return { deletionDurability: "tombstoned" };
+				},
+				deleteRlmSubagentRuntime: async (_childId, session) => {
+					await session?.disposeAsync();
+					return { deletionDurability: "absent" as const };
+				},
+			},
+		});
+		await expect(
+			root.runRlmChild("tombstoned late publication", {}, undefined, { signal: controller.signal }),
+		).rejects.toThrow("host request authority was revoked");
+		const internals = root as unknown as InspectableRlmSession;
+		await waitFor(() => internals._activeRlmChildRuns.size === 0);
+		const artifactDir = root.sessionManager.getSessionArtifactDir();
+		if (!artifactDir) throw new Error("Missing session artifact dir");
+		expect(readdirSync(artifactDir).filter((name) => name.startsWith("sub-"))).toHaveLength(1);
+		expect(await root.listRlmSubagents()).toEqual({ subagents: [] });
+		expect(internals._rlmChildDeletionQuarantines).toHaveLength(0);
+	});
+
+	it("removes a dispose-only host child's dir when a spawn is revoked before admission", async () => {
+		const controller = new AbortController();
+		const child = createSession();
+		const disposeChild = vi.spyOn(child, "disposeAsync");
+		// The default in-process AgentSessionRuntime self-host shape: no release
+		// hook, dispose-only deletion, no durable registry.
+		const runtimeHost: SubagentRuntimeHost = {
+			createRlmSubagentRuntime: async (options) => {
+				// Revoke while the runtime is being created, then publish late.
+				controller.abort();
+				options.onSessionPublished?.(child);
+				return { session: child };
+			},
+			deleteRlmSubagentRuntime: async (_childId, session) => {
+				await session?.disposeAsync();
+				return { deletionDurability: "absent" as const };
+			},
+		};
+		const root = createSession({ subagentRuntimeHost: runtimeHost });
+
+		const admission = root.runRlmChild("revoked under dispose-only host", {}, undefined, {
+			signal: controller.signal,
+		});
+
+		await expect(admission).rejects.toThrow("host request authority was revoked");
+		const internals = root as unknown as InspectableRlmSession;
+		await waitFor(() => internals._activeRlmChildRuns.size === 0);
+		await waitFor(() => disposeChild.mock.calls.length > 0);
+		expect(await root.listRlmSubagents()).toEqual({ subagents: [] });
+		expect(root.messages.filter((message) => message.role === "custom")).toEqual([]);
+		const artifactDir = root.sessionManager.getSessionArtifactDir();
+		if (!artifactDir) throw new Error("Missing session artifact dir");
+		await waitFor(() => readdirSync(artifactDir).filter((name) => name.startsWith("sub-")).length === 0);
+	});
+
+	it("cleans up a run when authority is already revoked at registration", async () => {
+		const root = createSession();
+		const controller = new AbortController();
+		const internals = root as unknown as InspectableRlmSession & {
+			_findLastAssistantMessage(): unknown;
+		};
+		// Revoke in the last window before the run is registered; an abort listener
+		// attached to an already-aborted signal never fires.
+		const originalFind = internals._findLastAssistantMessage.bind(root);
+		vi.spyOn(internals, "_findLastAssistantMessage").mockImplementation(() => {
+			controller.abort();
+			return originalFind();
+		});
+		let sawQueuedUpdate = false;
+		root.subscribe((event) => {
+			if (event.type === "rlm_child_update" && event.child.status === "queued") {
+				sawQueuedUpdate = true;
+			}
+		});
+
+		const admission = root.runRlmChild("revoked before registration", {}, undefined, {
+			signal: controller.signal,
+		});
+
+		await expect(admission).rejects.toThrow("host request authority was revoked");
+		expect(sawQueuedUpdate).toBe(false);
+		expect(internals._activeRlmChildRuns.size).toBe(0);
+		expect(await root.listRlmSubagents()).toEqual({ subagents: [] });
+		const artifactDir = root.sessionManager.getSessionArtifactDir();
+		if (!artifactDir) throw new Error("Missing session artifact dir");
+		expect(readdirSync(artifactDir).filter((name) => name.startsWith("sub-"))).toEqual([]);
+	});
+
+	it("does not return a spawn handle for a child cancelled between publication and admission", async () => {
+		const controller = new AbortController();
+		const child = createSession();
+		let root: AgentSession | undefined;
+		const runtimeHost: SubagentRuntimeHost = {
+			createRlmSubagentRuntime: async (options) => {
+				options.onSessionPublished?.(child);
+				// Cancel synchronously after publication resolves but before the awaiting
+				// admission continuation can run its checks.
+				const internals = root as unknown as InspectableRlmSession & {
+					_cancelRlmChildRun(run: InspectableRlmRun, reason: string): boolean;
+				};
+				const run = [...internals._activeRlmChildRuns.values()][0];
+				if (!run) throw new Error("Missing registered run");
+				internals._cancelRlmChildRun(run, "cancelled between publication and admission");
+				return { session: child };
+			},
+			deleteRlmSubagentRuntime: async (_childId, session) => {
+				await session?.disposeAsync();
+				return { deletionDurability: "absent" as const };
+			},
+		};
+		root = createSession({ subagentRuntimeHost: runtimeHost });
+
+		const admission = root.runRlmChild("cancel during admission", {}, undefined, {
+			signal: controller.signal,
+		});
+
+		await expect(admission).rejects.toThrow("cancelled between publication and admission");
+		const internals = root as unknown as InspectableRlmSession;
+		await waitFor(() => internals._activeRlmChildRuns.size === 0);
+		expect(await root.listRlmSubagents()).toEqual({ subagents: [] });
+	});
+
+	it("does not delete a subagent after rlm.delete_subagent authority is revoked", async () => {
+		const childId = "revoked-delete-child";
+		const childDir = join(tempDir, childId);
+		mkdirSync(childDir, { recursive: true });
+		const child = createSession({ rlmSessionDir: childDir });
+		child.setSessionName("revoked-delete-worker");
+		const disposeChild = vi.spyOn(child, "disposeAsync");
+		let listingStarted: () => void = () => {};
+		const listingStartedGate = new Promise<void>((resolve) => {
+			listingStarted = resolve;
+		});
+		let releaseListing: () => void = () => {};
+		const listingGate = new Promise<void>((resolve) => {
+			releaseListing = resolve;
+		});
+		const root = createSession({
+			agentMessageController: {
+				listAgents: async () => {
+					listingStarted();
+					await listingGate;
+					return { agents: [] };
+				},
+				sendAgentMessage: vi.fn(),
+			},
+		});
+		expect(root.registerRlmChildSession(childId, child)).toBe(true);
+
+		const replies: CapturedCommReply[] = [];
+		const manager = new KernelManager({
+			python: process.execPath,
+			hostHandlers: (root as unknown as InspectableRlmSession)._createKernelHostHandlers(),
+		});
+		try {
+			const kernel = manager as unknown as KernelCommTestApi;
+			kernel.sendCommMessage = async (commId, data) => {
+				replies.push({ commId, data });
+			};
+			kernel.handleCommMessage(
+				rlmCommOpenData("comm-delete-revoked", { type: "rlm.delete_subagent", target: "revoked-delete-worker" }),
+			);
+			await listingStartedGate;
+			kernel.handleCommMessage(rlmCommClose("comm-delete-revoked"));
+			releaseListing();
+			await new Promise<void>((resolve) => setImmediate(resolve));
+			expect(disposeChild).not.toHaveBeenCalled();
+			expect((await root.listRlmSubagents()).subagents).toMatchObject([{ rlm_child_id: childId }]);
+			expect(replies).toEqual([]);
+		} finally {
+			releaseListing();
+			await manager.dispose();
+		}
+	});
+
+	it("promotes a live deletion waiter after an aborted owner drains", async () => {
+		const childId = "promoted-delete-child";
+		const childDir = join(tempDir, childId);
+		mkdirSync(childDir, { recursive: true });
+		const child = createSession({ rlmSessionDir: childDir });
+		child.setSessionName("promoted-delete-worker");
+		let releaseFirst!: () => void;
+		const firstGate = new Promise<void>((resolve) => {
+			releaseFirst = resolve;
+		});
+		const authorities: Array<{ generation: number }> = [];
+		const deleteRuntime = vi.fn(async (_id: string, childSession: AgentSession | undefined, authority) => {
+			if (!authority) throw new Error("missing deletion authority");
+			authorities.push(authority);
+			authority.assertCurrent();
+			if (authorities.length === 1) await firstGate;
+			authority.assertCurrent();
+			await childSession?.disposeAsync();
+			return { deletionDurability: "absent" as const };
+		});
+		const root = createSession({
+			subagentRuntimeHost: {
+				createRlmSubagentRuntime: async () => {
+					throw new Error("unexpected child creation");
+				},
+				deleteRlmSubagentRuntime: deleteRuntime,
+			},
+		});
+		expect(root.registerRlmChildSession(childId, child)).toBe(true);
+		const ownerController = new AbortController();
+		const owner = root.deleteRlmSubagent("promoted-delete-worker", ownerController.signal);
+		await waitFor(() => deleteRuntime.mock.calls.length === 1);
+		const waiter = root.deleteRlmSubagent("promoted-delete-worker");
+		ownerController.abort();
+		await expect(owner).rejects.toThrow("host request authority was revoked");
+		releaseFirst();
+		await expect(waiter).resolves.toMatchObject({ subagent: { rlm_child_id: childId } });
+		expect(authorities).toHaveLength(2);
+		expect(authorities[1]?.generation).toBeGreaterThan(authorities[0]?.generation ?? Infinity);
+	});
+
+	it("keeps a live deletion owner authoritative when only its waiter aborts", async () => {
+		const childId = "caller-local-delete-child";
+		const childDir = join(tempDir, childId);
+		mkdirSync(childDir, { recursive: true });
+		const child = createSession({ rlmSessionDir: childDir });
+		child.setSessionName("caller-local-delete-worker");
+		let releaseDelete!: () => void;
+		const deleteGate = new Promise<void>((resolve) => {
+			releaseDelete = resolve;
+		});
+		const deleteRuntime = vi.fn(async (_id: string, childSession: AgentSession | undefined, authority) => {
+			authority?.assertCurrent();
+			await deleteGate;
+			authority?.assertCurrent();
+			await childSession?.disposeAsync();
+			return { deletionDurability: "absent" as const };
+		});
+		const root = createSession({
+			subagentRuntimeHost: {
+				createRlmSubagentRuntime: async () => {
+					throw new Error("unexpected child creation");
+				},
+				deleteRlmSubagentRuntime: deleteRuntime,
+			},
+		});
+		expect(root.registerRlmChildSession(childId, child)).toBe(true);
+		const owner = root.deleteRlmSubagent("caller-local-delete-worker");
+		await waitFor(() => deleteRuntime.mock.calls.length === 1);
+		const waiterController = new AbortController();
+		const waiter = root.deleteRlmSubagent("caller-local-delete-worker", waiterController.signal);
+		waiterController.abort();
+		await expect(waiter).rejects.toThrow("host request authority was revoked");
+		releaseDelete();
+		await expect(owner).resolves.toMatchObject({ subagent: { rlm_child_id: childId } });
+		expect(deleteRuntime).toHaveBeenCalledOnce();
 	});
 
 	it("runs parallel rlm comm requests independently", async () => {
@@ -3344,6 +4030,7 @@ describe("AgentSession RLM session dir", () => {
 	});
 
 	afterEach(() => {
+		vi.unstubAllEnvs();
 		session?.dispose();
 		session = undefined;
 		rmSync(tempDir, { recursive: true, force: true });
