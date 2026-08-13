@@ -3,6 +3,7 @@
 ## [Unreleased]
 
 - Fixed URLs not opening on click in fullscreen mode on terminals such as Ghostty; clicking a link in the transcript, dock, or overlays now opens it in the browser.
+- Fixed `agent_message.send` failures for already-active sessions to report an actionable message without exposing internal lease details.
 
 ## [0.7.2] - 2026-08-11
 
