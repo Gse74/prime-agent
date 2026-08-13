@@ -432,6 +432,8 @@ export const streamSimpleOpenAICompletions: StreamFunction<"openai-completions",
 	}
 
 	const base = buildBaseOptions(model, options, apiKey);
+	const maxTokens =
+		options?.maxTokens === undefined && model.maxTokens >= model.contextWindow ? undefined : base.maxTokens;
 	const requestedReasoning = options?.reasoning;
 	const reasoningSpecified = requestedReasoning !== undefined;
 	const clampedReasoning = reasoningSpecified ? clampThinkingLevel(model, requestedReasoning) : undefined;
@@ -440,6 +442,7 @@ export const streamSimpleOpenAICompletions: StreamFunction<"openai-completions",
 
 	return streamOpenAICompletions(model, context, {
 		...base,
+		maxTokens,
 		reasoningEffort,
 		reasoningEnabled: reasoningSpecified ? clampedReasoning !== "off" : undefined,
 		toolChoice,

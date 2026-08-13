@@ -49,6 +49,25 @@ interface ModelsDevModel {
 	};
 }
 
+interface NebiusCatalogFlavor {
+	model_id: string;
+	model_type?: string;
+	model_name?: string;
+	use_cases?: string[];
+	context_window_k?: number;
+	max_model_len?: number;
+	input_price_per_million_tokens?: number;
+	output_price_per_million_tokens?: number;
+}
+
+interface NebiusCatalogModel {
+	type?: string;
+	name?: string;
+	status?: string;
+	use_cases?: string[];
+	flavors?: NebiusCatalogFlavor[];
+}
+
 interface AiGatewayModel {
 	id: string;
 	name?: string;
@@ -111,6 +130,48 @@ const ZAI_THINKING_COMPAT: OpenAICompletionsCompat = {
 	supportsReasoningEffort: false,
 	thinkingFormat: "zai",
 };
+
+const NEBIUS_BASE_URL = "https://api.tokenfactory.nebius.com/v1";
+const NEBIUS_MODELS_URL = "https://tokenfactory.nebius.com/api/public/models_info";
+// https://api.tokenfactory.nebius.com/openapi.json
+// ChatCompletionRequest exposes store, max_tokens, reasoning_effort, stream usage, and strict tools;
+// ChatMessageRole omits developer, and Chat Completions does not expose OpenAI's 24h cache controls.
+const NEBIUS_COMPAT: OpenAICompletionsCompat = {
+	supportsStore: true,
+	supportsDeveloperRole: false,
+	supportsReasoningEffort: true,
+	supportsUsageInStreaming: true,
+	maxTokensField: "max_tokens",
+	supportsStrictMode: true,
+	supportsLongCacheRetention: false,
+};
+
+async function fetchNebiusCatalog(): Promise<NebiusCatalogModel[] | undefined> {
+	try {
+		console.log("Fetching models from Nebius Token Factory catalog...");
+		const response = await fetch(NEBIUS_MODELS_URL);
+		if (!response.ok) {
+			throw new Error(`HTTP ${response.status}`);
+		}
+		return (await response.json()) as NebiusCatalogModel[];
+	} catch (error) {
+		console.error("Failed to fetch Nebius Token Factory catalog; preserving the generated snapshot:", error);
+		return undefined;
+	}
+}
+
+function getNebiusContextWindow(model: ModelsDevModel | undefined, flavor: NebiusCatalogFlavor): number {
+	const publicContextWindow = (flavor.context_window_k ?? 4) * 1000;
+	const modelsDevContextWindow = model?.limit?.context;
+	if (modelsDevContextWindow === undefined) return Math.max(flavor.max_model_len ?? 4096, publicContextWindow);
+
+	// Token Factory publishes its display value in rounded "k" units. Preserve the exact
+	// models.dev value when it represents the same window, but prefer the live catalog when
+	// the two sources materially disagree. The rounded live value is conservative by design.
+	const difference = Math.abs(modelsDevContextWindow - publicContextWindow);
+	const matchingTolerance = Math.max(2048, publicContextWindow * 0.025);
+	return difference <= matchingTolerance ? modelsDevContextWindow : publicContextWindow;
+}
 
 const PRIME_INFERENCE_BASE_URL = "https://api.pinference.ai/api/v1";
 const PRIME_INFERENCE_COMPAT: OpenAICompletionsCompat = {
@@ -871,7 +932,10 @@ async function fetchAiGatewayModels(): Promise<Model<any>[]> {
 async function loadModelsDevData(): Promise<Model<any>[]> {
 	try {
 		console.log("Fetching models from models.dev API...");
-		const response = await fetch("https://models.dev/api.json");
+		const [response, nebiusCatalog] = await Promise.all([
+			fetch("https://models.dev/api.json"),
+			fetchNebiusCatalog(),
+		]);
 		const data = await response.json();
 
 		const models: Model<any>[] = [];
@@ -1244,6 +1308,58 @@ async function loadModelsDevData(): Promise<Model<any>[]> {
 					maxTokens: m.limit?.output || 4096,
 				});
 			}
+		}
+
+		// Token Factory's public catalog is authoritative for current availability and advertised
+		// capabilities. models.dev supplements its metadata when both catalogs contain the same ID.
+		if (nebiusCatalog) {
+			const modelsDevNebius = (data.nebius?.models ?? {}) as Record<string, ModelsDevModel>;
+			for (const catalogModel of nebiusCatalog) {
+				if (catalogModel.status && catalogModel.status !== "active") continue;
+				for (const flavor of catalogModel.flavors ?? []) {
+					const useCases = flavor.use_cases ?? catalogModel.use_cases ?? [];
+					if (!useCases.includes("function_calling")) continue;
+					if ((flavor.model_type ?? catalogModel.type) === "embedding") continue;
+
+					const modelId = flavor.model_id;
+					const m = modelsDevNebius[modelId];
+					const isDeepSeekV4 = modelId.toLowerCase().includes("deepseek-v4");
+					const contextWindow = getNebiusContextWindow(m, flavor);
+					const advertisedOutputLimit = flavor.max_model_len ?? m?.limit?.output ?? 4096;
+					const nebiusModel: Model<"openai-completions"> = {
+						id: modelId,
+						name: flavor.model_name ?? catalogModel.name ?? m?.name ?? modelId,
+						api: "openai-completions",
+						provider: "nebius",
+						baseUrl: NEBIUS_BASE_URL,
+						reasoning: useCases.includes("reasoning") || m?.reasoning === true,
+						input:
+							useCases.includes("image") || m?.modalities?.input?.includes("image")
+								? ["text", "image"]
+								: ["text"],
+						cost: {
+							input: flavor.input_price_per_million_tokens ?? m?.cost?.input ?? 0,
+							output: flavor.output_price_per_million_tokens ?? m?.cost?.output ?? 0,
+							cacheRead: m?.cost?.cache_read ?? 0,
+							cacheWrite: m?.cost?.cache_write ?? 0,
+						},
+						compat: {
+							...NEBIUS_COMPAT,
+							...(isDeepSeekV4 ? DEEPSEEK_V4_COMPAT : {}),
+						},
+						contextWindow,
+						maxTokens: Math.min(advertisedOutputLimit, contextWindow),
+					};
+
+					if (isDeepSeekV4) {
+						mergeThinkingLevelMap(nebiusModel, DEEPSEEK_V4_THINKING_LEVEL_MAP);
+					}
+					models.push(nebiusModel);
+				}
+			}
+		} else {
+			const existingProviders = EXISTING_MODELS as unknown as Record<string, Record<string, Model<any>>>;
+			models.push(...Object.values(existingProviders.nebius ?? {}));
 		}
 
 		// Process Fireworks models
