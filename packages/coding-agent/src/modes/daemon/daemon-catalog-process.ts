@@ -1,14 +1,14 @@
-import { type ChildProcess, spawn, spawnSync } from "node:child_process";
+import { type ChildProcess, spawn } from "node:child_process";
 import { randomUUID } from "node:crypto";
-import { closeSync, constants, openSync } from "node:fs";
-import { dirname, isAbsolute, join, relative, resolve, sep } from "node:path";
+import { closeSync, constants, openSync, readdirSync } from "node:fs";
+import { basename, dirname, isAbsolute, join, relative, resolve, sep } from "node:path";
 import { createCliSubprocessEnv, createCliSubprocessLaunchSpec } from "../../cli/subprocess-launch.js";
 import { getSessionsDir } from "../../config.js";
 import type { DeleteSessionFileResult } from "../../core/session-file-actions.js";
 import { deleteSessionFile } from "../../core/session-file-actions.js";
 import {
+	readSessionHeaderInfoFromBuffer,
 	readSessionInfo,
-	readSessionInfoFromBuffer,
 	type SessionInfo,
 	SessionManager,
 } from "../../core/session-manager.js";
@@ -73,7 +73,9 @@ interface SavedRlmSubagentRegistryEntry {
 	status?: unknown;
 }
 
-const MAX_RLM_REGISTRY_BYTES = 1024 * 1024;
+// Registry records carry prompts and spawn code; real profiles reach a few MB.
+const MAX_RLM_REGISTRY_BYTES = 16 * 1024 * 1024;
+const MAX_SESSION_HEADER_BYTES = 256 * 1024;
 const MAX_RLM_REGISTRY_RECORDS = 10_000;
 const MAX_RLM_FAMILY_EDGES = 10_000;
 const MAX_RLM_FAMILY_NODES = 10_000;
@@ -97,17 +99,38 @@ interface TrustedFile {
 	ino: string;
 }
 
+interface TrustedSessionMetadata {
+	messageCount: number;
+	firstMessage: string;
+	allMessagesText: string;
+	modifiedMs: number;
+	name?: string;
+	state?: SessionInfo["state"];
+	agentStatus?: SessionInfo["agentStatus"];
+}
+
+interface TrustedMetadataFile extends TrustedFile {
+	metadata: TrustedSessionMetadata;
+}
+
 interface TrustedSession extends SessionInfo {
-	/** The header claim is intentionally separate from SessionInfo's legacy fallback. */
-	persistedDepth: number;
+	/** The header claims are intentionally separate from SessionInfo's legacy fallback. */
+	persistedDepth?: number;
 	persistedParentPath?: string;
+	persistedVersion?: number;
+}
+
+/** A family member whose depth has been verified against the walk. */
+interface FamilySession extends TrustedSession {
+	persistedDepth: number;
 }
 
 function rlmSubagentRegistryPath(parent: SessionInfo, roots: ManagedRoots): string | undefined {
-	const parentDir = dirname(parent.path);
-	const artifactDir =
-		parentDir === roots.session.lexical ? roots.artifacts?.lexical : join(parentDir, "session-artifacts");
-	return artifactDir ? join(artifactDir, parent.id, "rlm-subagents.jsonl") : undefined;
+	// The session writer keeps a session's child registry beside its session
+	// dir: <dirname(sessionDir)>/session-artifacts/<header id>. Every such
+	// location is inside the profile's top-level artifacts root.
+	if (!roots.artifacts) return undefined;
+	return join(dirname(dirname(parent.path)), "session-artifacts", parent.id, "rlm-subagents.jsonl");
 }
 
 function isWithin(root: string, target: string): boolean {
@@ -123,6 +146,12 @@ let openAuthorityFdCountForTest = 0;
 /** @internal */
 export function getOpenCatalogAuthorityFdCountForTest(): number {
 	return openAuthorityFdCountForTest;
+}
+
+let helperSpawnCountForTest = 0;
+/** @internal */
+export function getCatalogHelperSpawnCountForTest(): number {
+	return helperSpawnCountForTest;
 }
 
 function openAuthorityRoot(path: string, optional = false): ManagedRoot | undefined {
@@ -145,6 +174,7 @@ function managedRoots(sessionDir: string | undefined): ManagedRoots {
 		return { session, artifacts };
 	} catch (error) {
 		closeSync(session.fd);
+		openAuthorityFdCountForTest--;
 		throw error;
 	}
 }
@@ -160,38 +190,157 @@ function closeManagedRoots(roots: ManagedRoots): void {
 
 const OPENAT_READ_HELPER = String.raw`import base64,json,os,stat,sys
 MAX=134217728
+SEARCH_MAX=65536
+PARSE_MAX=1048576
+PREVIEW_MAX=256
 def reject(): raise ValueError("invalid")
 def flags(directory=False):
  value=os.O_RDONLY|os.O_NOFOLLOW
  if directory: value|=os.O_DIRECTORY
  return value
-def main():
- req=json.loads(sys.stdin.buffer.read(131073))
- parts=req.get("parts"); limit=req.get("limit")
+def message_text(message):
+ content=message.get("content") if isinstance(message,dict) else None
+ if isinstance(content,str): return content
+ if isinstance(content,list): return " ".join(block.get("text","") for block in content if isinstance(block,dict) and block.get("type")=="text" and isinstance(block.get("text"),str))
+ return ""
+def append_search(current,text):
+ if not text or len(current)>=SEARCH_MAX: return current
+ next_text=(current+" " if current else "")+text
+ return current+next_text[len(current):len(current)+(SEARCH_MAX-len(current))]
+def parse_time(value):
+ if not isinstance(value,str): return None
+ try:
+  text=value.replace("Z","+00:00")
+  return __import__("datetime").datetime.fromisoformat(text).timestamp()*1000
+ except Exception: return None
+def string_prefix(text,key,limit,start=0):
+ index=text.find('"'+key+'"',start)
+ if index<0: return None
+ index+=len(key)+2
+ while index<len(text) and text[index].isspace(): index+=1
+ if index>=len(text) or text[index] != ":": return None
+ index+=1
+ while index<len(text) and text[index].isspace(): index+=1
+ if index>=len(text) or text[index] != '"': return None
+ index+=1; result=[]; escaped=False
+ while index<len(text) and len(result)<limit:
+  char=text[index]
+  if escaped: result.append(char); escaped=False
+  elif char=="\\": escaped=True
+  elif char=='"': break
+  else: result.append(char)
+  index+=1
+ return "".join(result)
+def scan_metadata(fd,mtime_ms):
+ os.lseek(fd,0,os.SEEK_SET)
+ stream=os.fdopen(os.dup(fd),"rb")
+ try:
+  header=None; count=0; first=""; search=""; name=None; state=None; agent_status=None; activity=None
+  while True:
+   # readline's limit prevents one hostile JSONL record from being materialized
+   # in the helper. Parse normal records; for oversize records inspect only their
+   # bounded prefix, then drain their remaining chunks before the next record.
+   raw=stream.readline(PARSE_MAX+1)
+   if not raw: break
+   oversized=len(raw)>PARSE_MAX and not raw.endswith(b"\n")
+   line=raw.decode("utf-8","replace").rstrip("\n")
+   if oversized:
+    if '"type":"message"' in line or '"type": "message"' in line:
+     count+=1
+     timestamp=parse_time(string_prefix(line,"timestamp",64) or "")
+     message_index=line.find('"message"')
+     role=string_prefix(line,"role",64,message_index if message_index>=0 else 0)
+     preview=string_prefix(line,"content",PREVIEW_MAX,message_index) if message_index>=0 else None
+     if preview is None and message_index>=0: preview=string_prefix(line,"text",PREVIEW_MAX,message_index)
+     if timestamp is not None and role in ("user","assistant"): activity=max(activity or 0,timestamp)
+     if role=="user" and not first: first=preview or "(large message)"
+    while raw and not raw.endswith(b"\n"):
+     raw=stream.readline(65536)
+    continue
+   if not line.strip(): continue
+   try: entry=json.loads(line)
+   except Exception: continue
+   if not isinstance(entry,dict): continue
+   kind=entry.get("type")
+   if kind=="session_info":
+    value=entry.get("name"); name=value.strip() if isinstance(value,str) and value.strip() else None
+   elif kind=="session_state":
+    value=entry.get("state"); status=value.get("status") if isinstance(value,dict) else None
+    if status in ("active","archived","crash"): state={"status":status}
+    elif status in ("hidden","sleep"): state={"status":"archived"}
+   elif kind=="agent_status":
+    value=entry.get("status")
+    if isinstance(value,dict):
+     agent_status={key:value[key] for key in ("summary","taskState","basedOnMessageCount") if key in value}
+   if header is None:
+    if kind!="session": return {"valid":False}
+    header=entry
+   if kind!="message": continue
+   count+=1
+   message=entry.get("message")
+   if not isinstance(message,dict) or not isinstance(message.get("role"),str) or "content" not in message: continue
+   role=message["role"]
+   if role not in ("user","assistant"): continue
+   timestamp=message.get("timestamp") if isinstance(message.get("timestamp"), (int,float)) and not isinstance(message.get("timestamp"),bool) else parse_time(entry.get("timestamp"))
+   if timestamp is not None: activity=max(activity or 0,timestamp)
+   text=message_text(message)
+   if not text: continue
+   search=append_search(search,text)
+   if role=="user" and not first: first=text
+  if header is None: return {"valid":False}
+  header_time=parse_time(header.get("timestamp"))
+  modified=activity if activity is not None and activity>0 else (header_time if header_time is not None else mtime_ms)
+  data={"valid":True,"messageCount":count,"firstMessage":first or "(no messages)","allMessagesText":search,"modifiedMs":modified}
+  if name is not None: data["name"]=name
+  if state is not None: data["state"]=state
+  if agent_status is not None: data["agentStatus"]=agent_status
+  return data
+ finally: stream.close()
+def serve(req):
+ request_id=req.get("id"); parts=req.get("parts"); limit=req.get("limit"); mode=req.get("mode"); root=req.get("root")
+ if not isinstance(request_id,str) or not request_id or len(request_id)>128: reject()
+ if mode not in ("read","header","stat","metadata") or root not in (3,4): reject()
  if not isinstance(parts,list) or not parts or not isinstance(limit,int) or limit<0 or limit>MAX: reject()
  if any(not isinstance(p,str) or not p or p in (".","..") or "/" in p or "\\" in p for p in parts): reject()
- current=os.dup(3)
+ current=os.dup(root)
  try:
   for part in parts[:-1]:
    nxt=os.open(part,flags(True),dir_fd=current); os.close(current); current=nxt
   fd=os.open(parts[-1],flags(False),dir_fd=current)
   try:
    before=os.fstat(fd)
-   if not stat.S_ISREG(before.st_mode) or before.st_size>limit: reject()
-   chunks=[]; total=0
-   while True:
-    chunk=os.read(fd,min(65536,limit+1-total))
-    if not chunk: break
-    chunks.append(chunk); total+=len(chunk)
-    if total>limit: reject()
+   if not stat.S_ISREG(before.st_mode): reject()
+   if mode=="read" and before.st_size>limit: reject()
+   payload={}
+   if mode in ("read","header"):
+    chunks=[]; total=0; done=False
+    while not done:
+     chunk=os.read(fd,min(65536,limit+1-total))
+     if not chunk: break
+     if mode=="header":
+      cut=chunk.find(b"\n")
+      if cut>=0: chunk=chunk[:cut+1]; done=True
+     chunks.append(chunk); total+=len(chunk)
+     if total>limit: reject()
+    payload["data"]=base64.b64encode(b"".join(chunks)).decode("ascii")
+   elif mode=="metadata": payload["data"]=scan_metadata(fd,before.st_mtime_ns/1000000)
    after=os.fstat(fd)
    if (before.st_dev,before.st_ino,before.st_mode)!=(after.st_dev,after.st_ino,after.st_mode): reject()
-   print(json.dumps({"data":base64.b64encode(b"".join(chunks)).decode("ascii"),"mtimeMs":after.st_mtime_ns/1000000,"dev":str(after.st_dev),"ino":str(after.st_ino)},separators=(",",":")))
+   payload.update({"mtimeMs":after.st_mtime_ns/1000000,"dev":str(after.st_dev),"ino":str(after.st_ino)})
+   return payload
   finally: os.close(fd)
  finally: os.close(current)
-try: main()
-except FileNotFoundError: sys.exit(44)
-except Exception: sys.stderr.write("catalog openat helper failed\n"); sys.exit(1)
+while True:
+ line=sys.stdin.buffer.readline(131073)
+ if not line: break
+ if len(line)>131072 or not line.endswith(b"\n"): sys.exit(1)
+ request=None
+ try:
+  request=json.loads(line); response=serve(request)
+ except FileNotFoundError: response={"error":"absent"}
+ except Exception: response={"error":"failed"}
+ response["id"]=request.get("id") if isinstance(request,dict) else None
+ sys.stdout.write(json.dumps(response,separators=(",",":"))+"\n"); sys.stdout.flush()
 `;
 
 /** Test-only seam runs after authority selection but before descriptor-relative traversal. */
@@ -201,62 +350,325 @@ export function setCatalogBeforeTrustedOpenForTest(hook: ((path: string) => void
 	beforeTrustedOpenForTest = hook;
 }
 
-function readTrustedFile(rawPath: string, roots: ManagedRoots, maxBytes: number): TrustedFile {
-	if (!isAbsolute(rawPath) || rawPath !== resolve(rawPath))
-		throw invalidFamilyTopology("session path is not canonical");
-	const root = [roots.session, roots.artifacts].find((candidate) => candidate && isWithin(candidate.lexical, rawPath));
-	if (!root) throw invalidFamilyTopology("session path escapes managed roots");
-	const suffix = relative(root.lexical, rawPath);
-	const parts = suffix.split(sep);
-	if (!suffix || parts.some((part) => !part || part === "." || part === "..")) {
-		throw invalidFamilyTopology("session path lacks a trusted file component");
+/** Test-only seam runs after a descriptor-bound header read, before metadata. */
+let afterTrustedHeaderForTest: ((path: string) => void) | undefined;
+/** @internal */
+export function setCatalogAfterTrustedHeaderForTest(hook: ((path: string) => void) | undefined): void {
+	afterTrustedHeaderForTest = hook;
+}
+
+/** Test-only helper launch override for terminal-path protocol tests. */
+let catalogHelperLaunchForTest: { command: string; args: string[] } | undefined;
+/** @internal */
+export function setCatalogHelperLaunchForTest(launch: { command: string; args: string[] } | undefined): void {
+	catalogHelperLaunchForTest = launch;
+}
+
+type TrustedReadMode = "read" | "header" | "stat" | "metadata";
+
+const TRUSTED_READ_TIMEOUT_MS = 5_000;
+const MAX_METADATA_RESPONSE_BYTES = 256 * 1024;
+
+function isTrustedSessionMetadata(value: unknown): value is TrustedSessionMetadata {
+	if (!value || typeof value !== "object") return false;
+	const metadata = value as Record<string, unknown>;
+	if (
+		metadata.valid !== true ||
+		typeof metadata.messageCount !== "number" ||
+		!Number.isSafeInteger(metadata.messageCount) ||
+		metadata.messageCount < 0 ||
+		typeof metadata.firstMessage !== "string" ||
+		typeof metadata.allMessagesText !== "string" ||
+		typeof metadata.modifiedMs !== "number" ||
+		!Number.isFinite(metadata.modifiedMs) ||
+		(metadata.name !== undefined && typeof metadata.name !== "string") ||
+		(metadata.state !== undefined &&
+			(!metadata.state ||
+				typeof metadata.state !== "object" ||
+				typeof (metadata.state as { status?: unknown }).status !== "string")) ||
+		(metadata.agentStatus !== undefined &&
+			(!metadata.agentStatus ||
+				typeof metadata.agentStatus !== "object" ||
+				typeof (metadata.agentStatus as { summary?: unknown }).summary !== "string" ||
+				typeof (metadata.agentStatus as { basedOnMessageCount?: unknown }).basedOnMessageCount !== "number"))
+	) {
+		return false;
 	}
-	beforeTrustedOpenForTest?.(rawPath);
-	const result = spawnSync(
-		process.execPath === process.env.PRIME_AGENT_KERNEL_PYTHON
-			? process.execPath
-			: (process.env.PRIME_AGENT_KERNEL_PYTHON ?? "python3"),
-		["-I", "-c", OPENAT_READ_HELPER],
-		{
-			input: JSON.stringify({ parts, limit: maxBytes }),
-			encoding: "utf8",
-			timeout: 5_000,
-			maxBuffer: maxBytes * 2 + 64 * 1024,
-			stdio: ["pipe", "pipe", "pipe", root.fd],
-			shell: false,
-		},
-	);
-	if (result.status === 44) throw invalidFamilyTopology("descriptor-relative artifact is absent");
-	if (result.error || result.status !== 0 || typeof result.stdout !== "string") {
-		throw invalidFamilyTopology("descriptor-relative artifact read failed");
+	return true;
+}
+
+/**
+ * One helper process serves every descriptor-relative read of a family walk.
+ * Both authority roots are passed at spawn (session on fd 3, artifacts on
+ * fd 4 when present) and selected per request; requests are newline-delimited
+ * JSON on stdin with one JSON response line each. Any protocol violation
+ * kills the helper and fails the walk closed.
+ */
+class TrustedReadSession {
+	private readonly child: ChildProcess;
+	private stdoutBuffer = "";
+	private failure: Error | undefined;
+	private pending:
+		| { resolve: (line: string) => void; reject: (error: Error) => void; timeout: NodeJS.Timeout; cap: number }
+		| undefined;
+	private queue: Promise<unknown> = Promise.resolve();
+	private stdinEnded = false;
+	private exit: { code: number | null; signal: NodeJS.Signals | null } | undefined;
+	private readonly stdoutFinished: Promise<void>;
+	private resolveStdoutFinished!: () => void;
+	/** Resolves for every terminal child-process path, including failed spawn. */
+	private readonly terminated: Promise<void>;
+	private resolveTerminated!: () => void;
+	private terminationSettled = false;
+
+	constructor(private readonly roots: ManagedRoots) {
+		const stdio: Array<"pipe" | "ignore" | number> = ["pipe", "pipe", "ignore", roots.session.fd];
+		if (roots.artifacts) stdio.push(roots.artifacts.fd);
+		this.stdoutFinished = new Promise((resolveFinished) => {
+			this.resolveStdoutFinished = resolveFinished;
+		});
+		this.terminated = new Promise((resolveTerminated) => {
+			this.resolveTerminated = resolveTerminated;
+		});
+		const launch = catalogHelperLaunchForTest ?? {
+			command:
+				process.execPath === process.env.PRIME_AGENT_KERNEL_PYTHON
+					? process.execPath
+					: (process.env.PRIME_AGENT_KERNEL_PYTHON ?? "python3"),
+			args: ["-I", "-c", OPENAT_READ_HELPER],
+		};
+		this.child = spawn(launch.command, launch.args, { stdio, shell: false });
+		helperSpawnCountForTest++;
+		this.child.stdin?.on("error", (error) =>
+			this.fail(new Error(`catalog openat helper write failed: ${String(error)}`)),
+		);
+		this.child.stdout?.setEncoding("utf8");
+		this.child.stdout?.on("data", (chunk: string) => this.handleStdout(chunk));
+		this.child.stdout?.on("end", () => {
+			this.resolveStdoutFinished();
+			if (this.stdoutBuffer !== "") this.fail(new Error("catalog openat helper left residual output"));
+		});
+		this.child.on("error", (error) => {
+			// spawn() reports an invalid executable with error and close, but no exit.
+			// Settle cleanup here so failed spawn cannot strand authority FDs.
+			this.resolveStdoutFinished();
+			this.settleTermination();
+			this.fail(new Error(`catalog openat helper failed: ${String(error)}`));
+		});
+		this.child.on("exit", (code, signal) => {
+			this.exit = { code, signal };
+			this.settleTermination();
+			if (!this.stdinEnded || code !== 0 || signal !== null) {
+				this.fail(new Error(`catalog openat helper exited (${signal ?? code ?? "unknown"})`));
+			}
+		});
+		this.child.on("close", (code, signal) => {
+			this.exit ??= { code, signal };
+			// close is terminal for failed spawn and confirms stdio is complete.
+			this.resolveStdoutFinished();
+			this.settleTermination();
+		});
 	}
-	try {
-		const wire = JSON.parse(result.stdout) as { data?: unknown; mtimeMs?: unknown; dev?: unknown; ino?: unknown };
+
+	async read(rawPath: string, maxBytes: number, mode: Exclude<TrustedReadMode, "metadata">): Promise<TrustedFile> {
+		const run = this.queue.then(() => this.readSerialized(rawPath, maxBytes, mode));
+		this.queue = run.catch(() => undefined);
+		return run;
+	}
+
+	async metadata(rawPath: string): Promise<TrustedMetadataFile> {
+		const run = this.queue.then(() => this.readMetadataSerialized(rawPath));
+		this.queue = run.catch(() => undefined);
+		return run;
+	}
+
+	/** End input and require the helper to finish silently and successfully. */
+	async close(): Promise<void> {
+		await this.queue;
+		if (this.failure) {
+			await this.awaitCleanup();
+			throw this.closeError(this.failure);
+		}
+		if (this.pending || this.stdoutBuffer !== "") {
+			this.fail(new Error("catalog openat helper has residual output"));
+			await this.awaitCleanup();
+			throw this.closeError(this.failure!);
+		}
+		this.stdinEnded = true;
+		this.child.stdin?.end();
+		await this.awaitCleanup();
+		if (this.failure || this.exit?.code !== 0 || this.exit?.signal !== null || this.stdoutBuffer !== "") {
+			const failure = this.failure ?? new Error("catalog openat helper did not exit cleanly");
+			if (!this.failure) this.fail(failure);
+			throw this.closeError(failure);
+		}
+	}
+
+	private settleTermination(): void {
+		if (this.terminationSettled) return;
+		this.terminationSettled = true;
+		this.resolveTerminated();
+	}
+
+	private async awaitCleanup(): Promise<void> {
+		await Promise.all([this.terminated, this.stdoutFinished]);
+	}
+
+	private closeError(failure: Error): Error {
+		return invalidFamilyTopology(`descriptor-relative artifact read failed: ${failure.message}`);
+	}
+
+	private async readMetadataSerialized(rawPath: string): Promise<TrustedMetadataFile> {
+		const file = await this.readSerialized(rawPath, 0, "metadata");
+		if (!file.metadata) throw invalidFamilyTopology("descriptor-relative artifact metadata is invalid");
+		return { ...file, metadata: file.metadata };
+	}
+
+	private async readSerialized(
+		rawPath: string,
+		maxBytes: number,
+		mode: TrustedReadMode,
+	): Promise<TrustedFile & { metadata?: TrustedSessionMetadata }> {
+		if (!isAbsolute(rawPath) || rawPath !== resolve(rawPath))
+			throw invalidFamilyTopology("session path is not canonical");
+		const root = [this.roots.session, this.roots.artifacts].find(
+			(candidate) => candidate && isWithin(candidate.lexical, rawPath),
+		);
+		if (!root) throw invalidFamilyTopology("session path escapes managed roots");
+		const suffix = relative(root.lexical, rawPath);
+		const parts = suffix.split(sep);
+		if (!suffix || parts.some((part) => !part || part === "." || part === "..")) {
+			throw invalidFamilyTopology("session path lacks a trusted file component");
+		}
+		beforeTrustedOpenForTest?.(rawPath);
+		const rootFd = root === this.roots.session ? 3 : 4;
+		const requestId = randomUUID();
+		const line = await this.exchange(
+			JSON.stringify({ id: requestId, parts, limit: maxBytes, mode, root: rootFd }),
+			mode === "metadata" ? MAX_METADATA_RESPONSE_BYTES : maxBytes * 2 + 64 * 1024,
+		);
+		let wire: { id?: unknown; error?: unknown; data?: unknown; mtimeMs?: unknown; dev?: unknown; ino?: unknown };
+		try {
+			wire = JSON.parse(line) as typeof wire;
+		} catch {
+			this.fail(new Error("catalog openat helper response is invalid"));
+			throw invalidFamilyTopology("descriptor-relative artifact response is invalid");
+		}
+		if (wire.id !== requestId) {
+			this.fail(new Error("catalog openat helper response id is shifted"));
+			throw invalidFamilyTopology("descriptor-relative artifact response is invalid");
+		}
+		if (wire.error === "absent") throw invalidFamilyTopology("descriptor-relative artifact is absent");
 		if (
-			typeof wire.data !== "string" ||
+			wire.error !== undefined ||
+			(mode === "stat"
+				? wire.data !== undefined
+				: mode === "metadata"
+					? !isTrustedSessionMetadata(wire.data)
+					: typeof wire.data !== "string") ||
 			typeof wire.mtimeMs !== "number" ||
 			typeof wire.dev !== "string" ||
 			typeof wire.ino !== "string"
-		)
-			throw new Error("invalid");
+		) {
+			throw invalidFamilyTopology("descriptor-relative artifact read failed");
+		}
 		return {
 			path: rawPath,
-			contents: Buffer.from(wire.data, "base64"),
+			contents: typeof wire.data === "string" ? Buffer.from(wire.data, "base64") : Buffer.alloc(0),
 			mtimeMs: wire.mtimeMs,
 			dev: wire.dev,
 			ino: wire.ino,
+			...(mode === "metadata" ? { metadata: wire.data as TrustedSessionMetadata } : {}),
 		};
-	} catch {
-		throw invalidFamilyTopology("descriptor-relative artifact response is invalid");
+	}
+
+	private exchange(request: string, responseCap: number): Promise<string> {
+		if (this.failure || this.stdinEnded)
+			return Promise.reject(
+				invalidFamilyTopology(
+					`descriptor-relative artifact read failed: ${this.failure?.message ?? "helper closed"}`,
+				),
+			);
+		return new Promise<string>((resolvePending, rejectPending) => {
+			const timeout = setTimeout(
+				() => this.fail(new Error("catalog openat helper timed out")),
+				TRUSTED_READ_TIMEOUT_MS,
+			);
+			this.pending = { resolve: resolvePending, reject: rejectPending, timeout, cap: responseCap };
+			this.child.stdin?.write(`${request}\n`, (error) => {
+				if (error) this.fail(new Error(`catalog openat helper write failed: ${String(error)}`));
+			});
+			this.drainStdout();
+		});
+	}
+
+	private handleStdout(chunk: string): void {
+		this.stdoutBuffer += chunk;
+		this.drainStdout();
+	}
+
+	private drainStdout(): void {
+		const pending = this.pending;
+		if (!pending) {
+			if (this.stdoutBuffer !== "") this.fail(new Error("catalog openat helper sent an unsolicited response"));
+			return;
+		}
+		const end = this.stdoutBuffer.indexOf("\n");
+		if (end === -1) {
+			if (this.stdoutBuffer.length > pending.cap) this.fail(new Error("catalog openat helper response overflow"));
+			return;
+		}
+		const line = this.stdoutBuffer.slice(0, end);
+		const suffix = this.stdoutBuffer.slice(end + 1);
+		this.stdoutBuffer = "";
+		this.pending = undefined;
+		clearTimeout(pending.timeout);
+		if (line.length > pending.cap || suffix !== "") {
+			this.fail(
+				new Error(
+					line.length > pending.cap
+						? "catalog openat helper response overflow"
+						: "catalog openat helper sent a shifted response",
+				),
+			);
+			pending.reject(invalidFamilyTopology("descriptor-relative artifact response is invalid"));
+			return;
+		}
+		pending.resolve(line);
+	}
+
+	private fail(error: Error): void {
+		if (this.failure) return;
+		this.failure = error;
+		// Failure is deliberately terminal. Clean shutdown is handled only by close().
+		this.child.kill("SIGKILL");
+		const pending = this.pending;
+		this.pending = undefined;
+		if (pending) {
+			clearTimeout(pending.timeout);
+			pending.reject(invalidFamilyTopology(`descriptor-relative artifact read failed: ${error.message}`));
+		}
 	}
 }
 
-async function readTrustedSession(path: string, roots: ManagedRoots): Promise<TrustedSession> {
-	const trusted = readTrustedFile(path, roots, 128 * 1024 * 1024);
-	const headerLine = trusted.contents
-		.toString("utf8", 0, Math.min(trusted.contents.length, 256 * 1024))
-		.split(/\r?\n/, 1)[0];
-	let header: { type?: unknown; id?: unknown; parentSession?: unknown; rlmDepth?: unknown };
+/**
+ * Topology claims (id, parent, depth) come from descriptor-bound header bytes.
+ * Display metadata (name, timestamps, previews) is not part of the trust
+ * decision. It is scanned inside the descriptor-bound helper and is bound to
+ * the trusted header by the identity check below.
+ */
+async function readTrustedSession(path: string, reader: TrustedReadSession): Promise<TrustedSession> {
+	const trusted = await reader.read(path, MAX_SESSION_HEADER_BYTES, "header");
+	const headerLine = trusted.contents.toString("utf8").split(/\r?\n/, 1)[0];
+	let header: {
+		type?: unknown;
+		id?: unknown;
+		parentSession?: unknown;
+		rlmDepth?: unknown;
+		version?: unknown;
+		cwd?: unknown;
+		timestamp?: unknown;
+	};
 	try {
 		header = JSON.parse(headerLine ?? "") as typeof header;
 	} catch {
@@ -264,35 +676,77 @@ async function readTrustedSession(path: string, roots: ManagedRoots): Promise<Tr
 	}
 	const hasParent = header.parentSession !== undefined;
 	const hasDepth = Number.isSafeInteger(header.rlmDepth) && (header.rlmDepth as number) >= 0;
+	const hasVersion = Number.isSafeInteger(header.version) && (header.version as number) >= 1;
 	if (
 		header.type !== "session" ||
 		typeof header.id !== "string" ||
 		header.id === "" ||
 		(hasParent && typeof header.parentSession !== "string") ||
 		(hasParent && header.parentSession === "") ||
-		(hasParent && !hasDepth) ||
-		(!hasParent && header.rlmDepth !== undefined && !hasDepth)
+		(header.rlmDepth !== undefined && !hasDepth) ||
+		(header.version !== undefined && !hasVersion)
 	)
 		throw invalidFamilyTopology("session header lacks trustworthy topology claims");
-	const persistedDepth = hasDepth ? (header.rlmDepth as number) : 0;
-	const info = await readSessionInfoFromBuffer(path, trusted.contents, { mtimeMs: trusted.mtimeMs });
-	if (!info || info.id !== header.id) throw invalidFamilyTopology("session metadata does not match its header");
+	const persistedDepth = hasDepth ? (header.rlmDepth as number) : undefined;
+	afterTrustedHeaderForTest?.(path);
+	// The metadata scan is bound to one descriptor, so it can skip giant entries
+	// without transferring a session body or reopening the pathname in Node.
+	const bound = await reader.metadata(path);
+	if (bound.dev !== trusted.dev || bound.ino !== trusted.ino)
+		throw invalidFamilyTopology("session changed after its trusted header read");
+	const headerInfo = readSessionHeaderInfoFromBuffer(path, trusted.contents, { mtimeMs: trusted.mtimeMs });
+	if (!headerInfo || headerInfo.id !== header.id)
+		throw invalidFamilyTopology("session metadata does not match its header");
+	const { metadata } = bound;
+	const info: SessionInfo = {
+		...headerInfo,
+		modified: new Date(metadata.modifiedMs),
+		messageCount: metadata.messageCount,
+		firstMessage: metadata.firstMessage,
+		allMessagesText: metadata.allMessagesText,
+		...(metadata.name !== undefined ? { name: metadata.name } : {}),
+		...(metadata.state !== undefined ? { state: metadata.state } : {}),
+		...(metadata.agentStatus !== undefined ? { agentStatus: metadata.agentStatus } : {}),
+	};
 	return {
 		...info,
 		path,
-		rlmDepth: persistedDepth,
-		persistedDepth,
+		rlmDepth: persistedDepth ?? 0,
+		parentSessionPath: hasParent ? (header.parentSession as string) : undefined,
+		...(persistedDepth !== undefined ? { persistedDepth } : {}),
 		...(hasParent ? { persistedParentPath: header.parentSession as string } : {}),
+		...(hasVersion ? { persistedVersion: header.version as number } : {}),
 	};
+}
+
+/**
+ * /fork and lineage-carrying /new save sessions directly into the sessions dir
+ * with a parentSession claim naming their source. That claim is fork ancestry,
+ * not rlm topology: the session is a family root and the claim is ignored.
+ * Parent claims that leave the sessions dir still fail closed.
+ */
+function asTrustedFamilyRoot(trusted: TrustedSession, roots: ManagedRoots): FamilySession {
+	if (trusted.persistedParentPath !== undefined) {
+		const claimedParent = resolve(dirname(trusted.path), trusted.persistedParentPath);
+		if (dirname(trusted.path) !== roots.session.lexical || !isWithin(roots.session.lexical, claimedParent)) {
+			throw invalidFamilyTopology("managed session seed claims a parent");
+		}
+		const { persistedParentPath: _forkSource, parentSessionPath: _forkLineage, ...root } = trusted;
+		return { ...root, rlmDepth: 0, persistedDepth: 0 };
+	}
+	if (trusted.persistedDepth !== undefined && trusted.persistedDepth !== 0) {
+		throw invalidFamilyTopology("managed session seed claims a nonzero depth");
+	}
+	return { ...trusted, rlmDepth: 0, persistedDepth: 0 };
 }
 
 async function readLatestRegistry(
 	path: string,
-	roots: ManagedRoots,
+	reader: TrustedReadSession,
 ): Promise<SavedRlmSubagentRegistryEntry[] | undefined> {
 	let contents: string;
 	try {
-		contents = readTrustedFile(path, roots, MAX_RLM_REGISTRY_BYTES).contents.toString("utf8");
+		contents = (await reader.read(path, MAX_RLM_REGISTRY_BYTES, "read")).contents.toString("utf8");
 	} catch (error) {
 		if ((error as Error).message.includes("descriptor-relative artifact is absent")) return undefined;
 		throw error;
@@ -311,7 +765,7 @@ async function readLatestRegistry(
 		if (
 			entry.type !== "rlm_subagent" ||
 			typeof entry.childId !== "string" ||
-			entry.childId === "" ||
+			!/^sub-[0-9a-f]{8}$/.test(entry.childId) ||
 			typeof entry.sessionFile !== "string" ||
 			entry.sessionFile === "" ||
 			(entry.status !== "running" && entry.status !== "completed" && entry.status !== "deleted")
@@ -323,18 +777,28 @@ async function readLatestRegistry(
 	return [...latest.values()];
 }
 
+function listSessionCandidates(sessionDir: string): string[] {
+	try {
+		return readdirSync(sessionDir)
+			.filter((entry) => entry.endsWith(".jsonl"))
+			.map((entry) => join(resolve(sessionDir), entry));
+	} catch {
+		return [];
+	}
+}
+
 export async function listCatalogFamilySessions(sessionDir?: string): Promise<SessionInfo[]> {
 	const effectiveSessionDir = sessionDir ?? getSessionsDir();
-	const roots = await SessionManager.listAll(undefined, effectiveSessionDir);
+	const roots = listSessionCandidates(effectiveSessionDir);
 	const authority = managedRoots(effectiveSessionDir);
+	const reader = new TrustedReadSession(authority);
+	let result: SessionInfo[] | undefined;
+	let traversalFailure: unknown;
 	try {
-		const sessions = new Map<string, TrustedSession>();
+		const sessions = new Map<string, FamilySession>();
 		const ids = new Map<string, string>();
-		for (const root of roots) {
-			const trusted = await readTrustedSession(root.path, authority);
-			if (trusted.persistedDepth !== 0 || trusted.persistedParentPath !== undefined) {
-				throw invalidFamilyTopology("managed session seed claims a parent");
-			}
+		for (const rootPath of roots) {
+			const trusted = asTrustedFamilyRoot(await readTrustedSession(rootPath, reader), authority);
 			const existingPath = ids.get(trusted.id);
 			if (existingPath && existingPath !== trusted.path)
 				throw invalidFamilyTopology("family contains a duplicate session id");
@@ -343,7 +807,7 @@ export async function listCatalogFamilySessions(sessionDir?: string): Promise<Se
 		}
 		let edges = 0;
 		const visited = new Set<string>();
-		const visit = async (parent: TrustedSession, depth: number, ancestors: ReadonlySet<string>): Promise<void> => {
+		const visit = async (parent: FamilySession, depth: number, ancestors: ReadonlySet<string>): Promise<void> => {
 			if (depth > MAX_RLM_FAMILY_DEPTH) throw invalidFamilyTopology("family depth limit exhausted");
 			const parentPath = parent.path;
 			if (ancestors.has(parentPath)) throw invalidFamilyTopology("family contains a cycle");
@@ -351,7 +815,7 @@ export async function listCatalogFamilySessions(sessionDir?: string): Promise<Se
 			visited.add(parentPath);
 			const registryPath = rlmSubagentRegistryPath(parent, authority);
 			if (!registryPath) return;
-			const entries = await readLatestRegistry(registryPath, authority);
+			const entries = await readLatestRegistry(registryPath, reader);
 			if (!entries) return;
 			const childAncestors = new Set(ancestors);
 			childAncestors.add(parentPath);
@@ -360,16 +824,45 @@ export async function listCatalogFamilySessions(sessionDir?: string): Promise<Se
 				if (++edges > MAX_RLM_FAMILY_EDGES) throw invalidFamilyTopology("family edge limit exhausted");
 				const childPath = entry.sessionFile as string;
 				if (childAncestors.has(childPath)) throw invalidFamilyTopology("family contains a cycle");
-				const child = await readTrustedSession(childPath, authority);
-				if (child.id !== entry.childId) throw invalidFamilyTopology("registry child id does not match session id");
-				if (child.persistedParentPath === undefined)
+				const trustedChild = await readTrustedSession(childPath, reader);
+				if (basename(childPath, ".jsonl") !== trustedChild.id)
+					throw invalidFamilyTopology("registry child session file does not match its header id");
+				// Registry reachability is not enough: bind the registry key to the
+				// directory the writer allocates directly below this parent's managed
+				// artifact root. This rejects arbitrary sessions-root descendants and
+				// prevents rekeying a real child under another sub-* id.
+				const childId = entry.childId as string;
+				const childSessionDir = dirname(childPath);
+				const parentSessionDir = dirname(parent.path);
+				const writerChildrenRoot =
+					parentSessionDir === authority.session.lexical
+						? join(authority.artifacts?.lexical ?? "", parent.id)
+						: parentSessionDir;
+				// The actual writer uses <parent artifact dir>/sub-*/<session-id>.jsonl.
+				// Registry keys name that immediate child directory, so neither a
+				// nested sessions root nor a re-keyed sibling is reachable.
+				const modernWriterPath =
+					/^sub-[0-9a-f]{8}$/.test(childId) &&
+					childId === basename(childSessionDir) &&
+					childSessionDir === join(writerChildrenRoot, childId);
+				if (!modernWriterPath) {
+					throw invalidFamilyTopology("registry child is outside the parent writer artifact layout");
+				}
+				if (trustedChild.persistedParentPath === undefined)
 					throw invalidFamilyTopology("child lacks a persisted parent path");
-				const claimedParentPath = resolve(dirname(child.path), child.persistedParentPath);
-				readTrustedFile(claimedParentPath, authority, 128 * 1024 * 1024);
+				// Old writers persisted no rlmDepth on children: an absent claim is
+				// derived from the traversed edge, but a contradicting claim is corrupt.
+				if (trustedChild.persistedDepth !== undefined && trustedChild.persistedDepth !== parent.persistedDepth + 1)
+					throw invalidFamilyTopology("child depth does not equal parent depth plus one");
+				const child: FamilySession = {
+					...trustedChild,
+					persistedDepth: parent.persistedDepth + 1,
+					rlmDepth: parent.persistedDepth + 1,
+				};
+				const claimedParentPath = resolve(dirname(child.path), trustedChild.persistedParentPath);
+				await reader.read(claimedParentPath, 0, "stat");
 				if (claimedParentPath !== parentPath)
 					throw invalidFamilyTopology("child parent path does not match traversed parent");
-				if (child.persistedDepth !== parent.persistedDepth + 1)
-					throw invalidFamilyTopology("child depth does not equal parent depth plus one");
 				const existingPath = ids.get(child.id);
 				if (existingPath && existingPath !== child.path)
 					throw invalidFamilyTopology("family contains a duplicate session id");
@@ -390,10 +883,25 @@ export async function listCatalogFamilySessions(sessionDir?: string): Promise<Se
 			}
 		};
 		for (const root of [...sessions.values()]) await visit(root, 0, new Set());
-		return [...sessions.values()];
-	} finally {
-		closeManagedRoots(authority);
+		result = [...sessions.values()];
+	} catch (error) {
+		traversalFailure = error;
 	}
+	let cleanupFailure: unknown;
+	try {
+		await reader.close();
+	} catch (error) {
+		cleanupFailure = error;
+	}
+	try {
+		closeManagedRoots(authority);
+	} catch (error) {
+		cleanupFailure ??= error;
+	}
+	// The traversal failure is authoritative; cleanup must not replace it.
+	if (traversalFailure !== undefined) throw traversalFailure;
+	if (cleanupFailure !== undefined) throw cleanupFailure;
+	return result!;
 }
 export async function listSavedSessionSiblings(sessionPath: string, sessionDir?: string): Promise<SessionInfo[]> {
 	const family = await listCatalogFamilySessions(sessionDir);
