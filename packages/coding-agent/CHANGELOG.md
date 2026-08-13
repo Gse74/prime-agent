@@ -3,6 +3,7 @@
 ## [Unreleased]
 
 - Fixed URLs not opening on click in fullscreen mode on terminals such as Ghostty; clicking a link in the transcript, dock, or overlays now opens it in the browser.
+- Fixed unnamed agent-message labels preferring a runtime ID over the durable session ID returned by `agent_message.list_agents()`.
 
 ## [0.7.2] - 2026-08-11
 
