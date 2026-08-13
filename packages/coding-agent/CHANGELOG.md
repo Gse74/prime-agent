@@ -3,6 +3,7 @@
 ## [Unreleased]
 
 - Fixed URLs not opening on click in fullscreen mode on terminals such as Ghostty; clicking a link in the transcript, dock, or overlays now opens it in the browser.
+- Added a `thinking` argument to `rlm(...)` so a spawned child can run at its own reasoning level instead of inheriting the parent's, clamped against the child's model ([#703](https://github.com/PrimeIntellect-ai/prime-agent/issues/703)).
 
 ## [0.7.2] - 2026-08-11
 
