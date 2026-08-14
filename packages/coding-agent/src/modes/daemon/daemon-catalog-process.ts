@@ -5,9 +5,83 @@ import { dirname, join, resolve } from "node:path";
 import { createCliSubprocessEnv, createCliSubprocessLaunchSpec } from "../../cli/subprocess-launch.js";
 import type { DeleteSessionFileResult } from "../../core/session-file-actions.js";
 import { deleteSessionFile } from "../../core/session-file-actions.js";
-import { readSessionInfo, type SessionInfo, SessionManager } from "../../core/session-manager.js";
+import {
+	acquireSessionLease,
+	canonicalSessionPath,
+	SESSION_LEASE_OWNER_ID_ENV,
+	SESSION_LEASES_ENABLED_ENV,
+	SessionAlreadyActiveError,
+	type SessionLease,
+} from "../../core/session-lease.js";
+import {
+	type ExactRecoveryAuthority,
+	type ExactRecoveryStaleReason,
+	readSessionInfo,
+	type SessionInfo,
+	SessionManager,
+} from "../../core/session-manager.js";
 
 export const DAEMON_CATALOG_ROLE_ENV = "PRIME_AGENT_INTERNAL_DAEMON_CATALOG";
+
+const RECOVERY_LEASE_OWNER_PREFIX = "worker-recovery:";
+const WORKER_RECOVERY_MARKER = "prime-agent.worker_recovery";
+const WORKER_RECOVERY_MESSAGE =
+	"<prime_agent_worker_interrupted>\nThe isolated session worker stopped during in-flight work. The saved transcript was recovered, but uncertain model, tool, bash, or child-agent work was not replayed. Inspect external side effects before continuing.\n</prime_agent_worker_interrupted>";
+
+export interface CatalogRecoveryAuthority extends ExactRecoveryAuthority {
+	readonly agentDir: string;
+}
+
+export type CatalogRecoveryStaleReason = ExactRecoveryStaleReason | "live_session_owner" | "marker_authority_mismatch";
+
+export type CatalogRecoveryResult =
+	| { readonly status: "applied" }
+	| { readonly status: "already_applied" }
+	| { readonly status: "stale"; readonly reason: CatalogRecoveryStaleReason };
+
+function isCatalogRecoveryAuthority(value: unknown): value is CatalogRecoveryAuthority {
+	if (!value || typeof value !== "object") return false;
+	const authority = value as Partial<CatalogRecoveryAuthority>;
+	if (
+		typeof authority.operationId !== "string" ||
+		!/^[0-9a-f]{8}-[0-9a-f]{4}-[1-5][0-9a-f]{3}-[89ab][0-9a-f]{3}-[0-9a-f]{12}$/i.test(authority.operationId) ||
+		typeof authority.activeSessionId !== "string" ||
+		authority.activeSessionId.length === 0 ||
+		typeof authority.sessionId !== "string" ||
+		authority.sessionId.length === 0 ||
+		typeof authority.agentDir !== "string" ||
+		authority.agentDir.length === 0 ||
+		typeof authority.sessionFile !== "string" ||
+		authority.sessionFile.length === 0 ||
+		(typeof authority.headEntryId !== "string" && authority.headEntryId !== null) ||
+		(typeof authority.headEntryId === "string" && authority.headEntryId.length === 0) ||
+		(typeof authority.assistantEntryId !== "string" && authority.assistantEntryId !== null) ||
+		(typeof authority.assistantEntryId === "string" && authority.assistantEntryId.length === 0) ||
+		typeof authority.lineageDigest !== "string" ||
+		!/^[0-9a-f]{64}$/i.test(authority.lineageDigest) ||
+		!Array.isArray(authority.toolCalls)
+	) {
+		return false;
+	}
+	const ids = new Set<string>();
+	for (const call of authority.toolCalls) {
+		if (
+			!call ||
+			typeof call.id !== "string" ||
+			call.id.length === 0 ||
+			typeof call.name !== "string" ||
+			call.name.length === 0
+		) {
+			return false;
+		}
+		if (ids.has(call.id)) return false;
+		ids.add(call.id);
+	}
+	return !(
+		(authority.headEntryId === null && authority.assistantEntryId !== null) ||
+		(authority.assistantEntryId === null && authority.toolCalls.length > 0)
+	);
+}
 
 interface SessionInfoWire extends Omit<SessionInfo, "created" | "modified"> {
 	created: string;
@@ -25,8 +99,7 @@ type CatalogRequest =
 			type: "request";
 			id: string;
 			command: "mark_interrupted";
-			sessionPath: string;
-			activeSessionId: string;
+			authority: CatalogRecoveryAuthority;
 			operations: string[];
 	  }
 	| { type: "request"; id: string; command: "shutdown" };
@@ -266,16 +339,12 @@ async function handleCatalogRequest(request: CatalogRequest): Promise<void> {
 				return;
 			}
 			case "mark_interrupted":
-				SessionManager.open(request.sessionPath).appendCustomMessageEntry(
-					"prime-agent.worker_recovery",
-					"<prime_agent_worker_interrupted>\nThe isolated session worker stopped during in-flight work. The saved transcript was recovered, but uncertain model, tool, bash, or child-agent work was not replayed. Inspect external side effects before continuing.\n</prime_agent_worker_interrupted>",
-					false,
-					{
-						activeSessionId: request.activeSessionId,
-						operations: request.operations,
-					},
-				);
-				sendCatalogMessage({ type: "response", id: request.id, success: true });
+				sendCatalogMessage({
+					type: "response",
+					id: request.id,
+					success: true,
+					data: await markSessionInterrupted(request.authority, request.operations),
+				});
 				return;
 			case "shutdown":
 				sendCatalogMessage({ type: "response", id: request.id, success: true });
@@ -290,6 +359,151 @@ async function handleCatalogRequest(request: CatalogRequest): Promise<void> {
 			error: error instanceof Error ? error.message : String(error),
 		});
 	}
+}
+
+const recoveryQueues = new Map<string, Promise<void>>();
+
+function serializeRecovery<T>(sessionPath: string, action: () => Promise<T> | T): Promise<T> {
+	const previous = recoveryQueues.get(sessionPath) ?? Promise.resolve();
+	const result = previous.catch(() => undefined).then(action);
+	const settled = result.then(
+		() => undefined,
+		() => undefined,
+	);
+	recoveryQueues.set(sessionPath, settled);
+	void settled.then(() => {
+		if (recoveryQueues.get(sessionPath) === settled) recoveryQueues.delete(sessionPath);
+	});
+	return result;
+}
+
+/**
+ * Marker dedupe is bound to the full exact authority binding (operationId
+ * selects the marker; every authority field including the runtime identity
+ * must match): a journal may only reuse an operationId for an identical
+ * authority epoch, so a marker carrying a different authority can never
+ * authorize this request. The persisted marker records the full normalized
+ * authority it was applied under.
+ */
+function sameRecoveryMarkerAuthority(stored: unknown, authority: CatalogRecoveryAuthority): boolean {
+	if (!stored || typeof stored !== "object") return false;
+	const candidate = stored as Partial<CatalogRecoveryAuthority>;
+	if (
+		typeof candidate.operationId !== "string" ||
+		candidate.operationId !== authority.operationId ||
+		typeof candidate.activeSessionId !== "string" ||
+		candidate.activeSessionId !== authority.activeSessionId ||
+		typeof candidate.sessionId !== "string" ||
+		candidate.sessionId !== authority.sessionId ||
+		typeof candidate.agentDir !== "string" ||
+		candidate.agentDir !== authority.agentDir ||
+		typeof candidate.sessionFile !== "string" ||
+		canonicalSessionPath(candidate.sessionFile) !== authority.sessionFile ||
+		candidate.headEntryId !== authority.headEntryId ||
+		candidate.assistantEntryId !== authority.assistantEntryId ||
+		candidate.lineageDigest !== authority.lineageDigest ||
+		!Array.isArray(candidate.toolCalls) ||
+		candidate.toolCalls.length !== authority.toolCalls.length
+	) {
+		return false;
+	}
+	for (let i = 0; i < authority.toolCalls.length; i++) {
+		const storedCall = candidate.toolCalls[i] as { id?: unknown; name?: unknown } | undefined;
+		const expected = authority.toolCalls[i]!;
+		if (!storedCall || storedCall.id !== expected.id || storedCall.name !== expected.name) {
+			return false;
+		}
+	}
+	return true;
+}
+
+/**
+ * Find the global recovery marker for `operationId`. The lookup is global
+ * rather than active-branch-only so later branching cannot cause a completed
+ * operation to be applied again, but a marker only counts when its recorded
+ * authority exactly matches the request.
+ */
+function findRecoveryMarker(
+	session: SessionManager,
+	authority: CatalogRecoveryAuthority,
+): { readonly sameAuthority: boolean } | undefined {
+	for (const entry of session.getEntries()) {
+		if (entry.type !== "custom_message" || entry.customType !== WORKER_RECOVERY_MARKER) continue;
+		const details = entry.details as { operationId?: unknown; authority?: unknown } | undefined;
+		if (details?.operationId !== authority.operationId) continue;
+		return { sameAuthority: sameRecoveryMarkerAuthority(details.authority, authority) };
+	}
+	return undefined;
+}
+
+/**
+ * Apply exact-authority recovery to an open session: global marker dedupe
+ * (operationId plus the full recorded authority), then synthetic results for
+ * the journaled tool calls, then one final operation marker. Stale authority
+ * performs no writes. The caller owns lease fencing and per-path serialization
+ * so the session file cannot race another owner or writer.
+ */
+export function applyWorkerRecoveryToSession(
+	session: SessionManager,
+	authority: CatalogRecoveryAuthority,
+	operations: readonly string[],
+): CatalogRecoveryResult {
+	const marker = findRecoveryMarker(session, authority);
+	if (marker) {
+		return marker.sameAuthority
+			? { status: "already_applied" }
+			: { status: "stale", reason: "marker_authority_mismatch" };
+	}
+	const recovery = session.closeUnresolvedToolCallsWithAuthority(authority);
+	if (recovery.status === "stale") return recovery;
+	session.appendCustomMessageEntryWithRollback(WORKER_RECOVERY_MARKER, WORKER_RECOVERY_MESSAGE, false, {
+		operationId: authority.operationId,
+		activeSessionId: authority.activeSessionId,
+		operations: [...operations],
+		authority,
+	});
+	return { status: "applied" };
+}
+
+/**
+ * Recover exactly the journal-authorized interrupted turn under the canonical
+ * session lease. Synthetic results precede one global operation marker; stale
+ * authority performs no writes and persistence failures remain retryable.
+ */
+export async function markSessionInterrupted(
+	authority: CatalogRecoveryAuthority,
+	operations: string[],
+): Promise<CatalogRecoveryResult> {
+	if (!isCatalogRecoveryAuthority(authority) || !operations.every((operation) => operation.length > 0)) {
+		throw new Error("Invalid exact worker recovery authority");
+	}
+	const sessionPath = canonicalSessionPath(authority.sessionFile);
+	const normalizedAuthority: CatalogRecoveryAuthority = { ...authority, sessionFile: sessionPath };
+	return serializeRecovery(sessionPath, (): CatalogRecoveryResult => {
+		let lease: SessionLease | undefined;
+		try {
+			lease = acquireSessionLease(sessionPath, authority.agentDir, {
+				...process.env,
+				[SESSION_LEASES_ENABLED_ENV]: "1",
+				[SESSION_LEASE_OWNER_ID_ENV]: `${RECOVERY_LEASE_OWNER_PREFIX}${authority.operationId}`,
+			});
+		} catch (error) {
+			if (error instanceof SessionAlreadyActiveError) {
+				if (error.activeSessionId?.startsWith(RECOVERY_LEASE_OWNER_PREFIX)) {
+					throw new Error(`Concurrent recovery owns the session lease: ${sessionPath}`);
+				}
+				return { status: "stale", reason: "live_session_owner" };
+			}
+			throw error;
+		}
+		if (!lease) throw new Error(`Could not enable the recovery session lease: ${sessionPath}`);
+		try {
+			const session = SessionManager.open(sessionPath);
+			return applyWorkerRecoveryToSession(session, normalizedAuthority, operations);
+		} finally {
+			lease.release();
+		}
+	});
 }
 
 export class DaemonCatalogClient {
@@ -369,13 +583,12 @@ export class DaemonCatalogClient {
 		return data.archived;
 	}
 
-	async markInterrupted(sessionPath: string, activeSessionId: string, operations: string[]): Promise<void> {
-		await this.request({
+	markInterrupted(authority: CatalogRecoveryAuthority, operations: string[]): Promise<CatalogRecoveryResult> {
+		return this.request<CatalogRecoveryResult>({
 			type: "request",
 			id: randomUUID(),
 			command: "mark_interrupted",
-			sessionPath,
-			activeSessionId,
+			authority,
 			operations,
 		});
 	}
