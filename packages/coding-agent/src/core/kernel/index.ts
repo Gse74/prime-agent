@@ -55,84 +55,68 @@ export class KernelBusyAfterInterruptError extends Error {
 /** Comm target the kernel-side `rlm.host_request` shim opens for typed host requests. */
 export const HOST_COMM_TARGET = "host.request";
 
-/**
- * Handles one typed request from Python code running in the kernel.
- * The returned record is sent back verbatim as the comm reply payload.
- *
- * This legacy unary compatibility alias remains the dispatcher and registration
- * contract while context-aware handlers are staged separately below.
- */
-export type HostRequestHandler = (payload: Record<string, unknown>) => Promise<Record<string, unknown>>;
+/** A host-request payload is data only; dispatch authority is never taken from it. */
+export type HostRequestPayload = Record<string, unknown>;
 
 /**
- * Per-call authority supplied by the host-request dispatcher.
- * `requestId` is an opaque host-minted correlation token and `isCurrent()`
- * lets an implementation reject work after its authority is revoked.
+ * Per-call authority minted by this dispatcher. Although its TypeScript shape is
+ * exported for handler implementations, a value is accepted only when this module
+ * has registered its object identity. Revocation is observable via the signal.
  */
 export interface HostRequestContext {
-	readonly requestId: string;
-	readonly generation: number;
 	readonly signal: AbortSignal;
-	isCurrent(): boolean;
 }
 
-const hostRequestHandlerBrand = Symbol("hostRequestHandler");
+const factoryCreatedHostRequestHandlers = new WeakSet<object>();
+const dispatcherCreatedHostRequestContexts = new WeakSet<object>();
 
-/** A context-aware implementation that must receive dispatcher authority. */
-export type HostRequestHandlerImplementation = (
-	payload: Record<string, unknown>,
+/** Compatibility marker accepted from unchanged context-aware registrations. */
+export interface HostRequestHandlerOptions {
+	readonly contextAware: true;
+}
+
+export const contextAwareHostRequestHandler: HostRequestHandlerOptions = Object.freeze({ contextAware: true });
+
+/** Handlers receive dispatcher-minted context; provenance is always checked at dispatch time. */
+export type HostRequestHandler = (
+	payload: HostRequestPayload,
 	context: HostRequestContext,
 ) => Promise<Record<string, unknown>>;
 
-/** A factory-minted, context-aware host-request handler capability. */
-type HostRequestHandlerCapability = HostRequestHandlerImplementation & { readonly [hostRequestHandlerBrand]: true };
-
-/** Runtime provenance cannot be recreated by copying the nominal symbol property. */
-const factoryCreatedHostRequestHandlers = new WeakSet<object>();
-
 function assertGenuineHostRequestContext(context: unknown): asserts context is HostRequestContext {
-	if (
-		typeof context !== "object" ||
-		context === null ||
-		typeof (context as HostRequestContext).requestId !== "string" ||
-		!(context as HostRequestContext).requestId ||
-		!Number.isSafeInteger((context as HostRequestContext).generation) ||
-		typeof (context as HostRequestContext).isCurrent !== "function" ||
-		typeof (context as HostRequestContext).signal !== "object" ||
-		(context as HostRequestContext).signal === null ||
-		typeof (context as HostRequestContext).signal.aborted !== "boolean" ||
-		typeof (context as HostRequestContext).signal.addEventListener !== "function"
-	) {
+	if (typeof context !== "object" || context === null || !dispatcherCreatedHostRequestContexts.has(context)) {
 		throw new Error("host request context is invalid");
 	}
 }
 
+function mintHostRequestContext(controller: AbortController): HostRequestContext {
+	const context: HostRequestContext = Object.freeze({ signal: controller.signal });
+	dispatcherCreatedHostRequestContexts.add(context);
+	return context;
+}
+
 /**
- * Creates a branded wrapper rather than mutating its implementation. Both its
- * generic shape and runtime arity reject unary callbacks before they can run.
+ * Mint a host-request capability. Only factory-minted handlers are dispatched,
+ * and every call is gated on a dispatcher-minted context.
  */
-export function createHostRequestHandler<T extends HostRequestHandlerImplementation>(
-	implementation: T,
-	..._unaryRejection: Parameters<T> extends [unknown, unknown, ...unknown[]]
-		? []
-		: ["host request handlers must accept payload and context"]
-): HostRequestHandlerCapability {
-	if (implementation.length < 2) throw new Error("host request handlers must accept payload and context");
-	const handler = async (payload: Record<string, unknown>, context: HostRequestContext) => {
+export function createHostRequestHandler<
+	T extends (payload: HostRequestPayload, context: HostRequestContext) => Promise<Record<string, unknown>>,
+>(implementation: T, options?: HostRequestHandlerOptions): HostRequestHandler {
+	if (options !== undefined && options.contextAware !== true) {
+		throw new Error("host request handler options are invalid");
+	}
+	const handler = async (payload: HostRequestPayload, context: HostRequestContext) => {
 		assertGenuineHostRequestContext(context);
+		if (context.signal.aborted) throw new Error("host request authority was revoked");
 		return implementation(payload, context);
 	};
 	factoryCreatedHostRequestHandlers.add(handler);
-	return Object.defineProperty(handler, hostRequestHandlerBrand, { value: true }) as HostRequestHandlerCapability;
+	return handler;
 }
 
-/** Reject copied-symbol and raw-function forgeries before they observe authenticated payloads. */
-export function assertHostRequestHandler(value: unknown): asserts value is HostRequestHandlerCapability {
-	if (
-		typeof value !== "function" ||
-		(value as Partial<HostRequestHandlerCapability>)[hostRequestHandlerBrand] !== true ||
-		!factoryCreatedHostRequestHandlers.has(value)
-	) {
+/** Reject raw-function forgeries before they observe payload data. */
+export function assertHostRequestHandler(value: unknown): asserts value is HostRequestHandler {
+	if (typeof value !== "function" || !factoryCreatedHostRequestHandlers.has(value)) {
 		throw new Error("host request handler is not a dispatcher-created capability");
 	}
 }
@@ -616,6 +600,14 @@ export class KernelManager {
 	// attribute their spawning program.
 	private lastCellCode?: string;
 	private readonly inFlightHostRequests = new Set<Promise<void>>();
+	/** Active requests own revocable dispatcher authority, keyed by comm identity. */
+	private readonly activeHostRequestControllers = new Map<string, AbortController>();
+	/** Monotonic terminal admission gate: shutdown never grants new host-request authority. */
+	private hostRequestsClosed = false;
+	/** Incremented synchronously by every public terminal lifecycle entry point. */
+	private terminalRevision = 0;
+	/** Once terminal, this manager can never reopen host-request admission. */
+	private terminal = false;
 	private state: "idle" | "starting" | "running" | "shutdown" = "idle";
 	/** Memoized so concurrent callers all await the same in-flight startup. */
 	private startPromise?: Promise<void>;
@@ -644,6 +636,9 @@ export class KernelManager {
 	}
 
 	async start(options: KernelStartOptions = {}): Promise<void> {
+		if (this.terminal) {
+			throw new Error("Kernel was disposed");
+		}
 		if (options.signal?.aborted) {
 			throw createKernelStartupAbortError();
 		}
@@ -658,6 +653,8 @@ export class KernelManager {
 
 	private async doStart(startOptions: KernelStartOptions): Promise<void> {
 		if (this.state !== "idle") return;
+		if (this.terminal) throw new Error("Kernel was disposed");
+		this.hostRequestsClosed = false;
 		this.state = "starting";
 		installSignalHandlersOnce();
 		// Tracked from the moment startup begins so session cleanup and signal
@@ -757,9 +754,7 @@ export class KernelManager {
 			conn = await this.waitForResolvedConnection(connectionPath);
 			this.connection = conn;
 		} catch (e) {
-			const canRetryStartup = (this.state as string) !== "shutdown";
-			await this.shutdown();
-			if (canRetryStartup) this.state = "idle";
+			await this.cleanupFailedStartupForRetry();
 			throw e;
 		}
 
@@ -778,14 +773,25 @@ export class KernelManager {
 		try {
 			await this.probeReady();
 		} catch (e) {
-			const canRetryStartup = (this.state as string) !== "shutdown";
-			await this.shutdown();
-			if (canRetryStartup) this.state = "idle";
+			await this.cleanupFailedStartupForRetry();
 			throw e;
 		}
 
+		if (this.terminal) {
+			this.cleanupResources();
+			throw new Error("Kernel was disposed during startup");
+		}
 		this.state = "running";
 		this.startForkedLivenessMonitor();
+	}
+
+	private async cleanupFailedStartupForRetry(): Promise<void> {
+		const terminalRevision = this.terminalRevision;
+		await this.shutdownInternal();
+		if (!this.terminal && terminalRevision === this.terminalRevision && this.state === "shutdown") {
+			this.hostRequestsClosed = false;
+			this.state = "idle";
+		}
 	}
 
 	// A forked kernel isn't a direct child, so no "exit" fires when it dies. Poll its
@@ -887,11 +893,22 @@ export class KernelManager {
 	}
 
 	/** Queue and run a cell, serializing against all other executions. */
-	private async enqueueExecute(code: string, opts: ExecuteOptions): Promise<ExecuteResult> {
+	private async enqueueExecute(
+		code: string,
+		opts: ExecuteOptions,
+		lifecycle?: { allowTerminalRunning: true },
+	): Promise<ExecuteResult> {
 		if (opts.signal?.aborted) {
 			return { stdout: "", stderr: "", status: "aborted", durationMs: 0 };
 		}
-		await this.start({ signal: opts.signal });
+		if (this.terminal && !lifecycle?.allowTerminalRunning) {
+			throw new Error("Kernel was disposed");
+		}
+		if (lifecycle?.allowTerminalRunning) {
+			if (!this.terminal || !this.isRunning) throw new Error("Kernel is not running for terminal snapshot");
+		} else {
+			await this.start({ signal: opts.signal });
+		}
 		if ((this.state as string) === "shutdown") {
 			throw new Error("Kernel has been shut down");
 		}
@@ -905,12 +922,18 @@ export class KernelManager {
 
 		const started = Date.now();
 		try {
+			if (this.terminal && !lifecycle?.allowTerminalRunning) {
+				throw new Error("Kernel was disposed");
+			}
 			await this.waitForActiveExecutionToClearForReuse(opts.signal);
 			if (opts.signal?.aborted) {
 				return { stdout: "", stderr: "", status: "aborted", durationMs: Date.now() - started };
 			}
 			if ((this.state as string) === "shutdown") {
 				throw new Error("Kernel has been shut down");
+			}
+			if (this.terminal && !lifecycle?.allowTerminalRunning) {
+				throw new Error("Kernel was disposed");
 			}
 			return await this.executeInner(code, opts, started);
 		} finally {
@@ -1273,6 +1296,7 @@ export class KernelManager {
 		if (msgType === "comm_close") {
 			this.commTargets.delete(commId);
 			this.handledHostRequestCommIds.delete(commId);
+			this.revokeHostRequest(commId, "host request comm was closed");
 			return;
 		}
 
@@ -1294,24 +1318,37 @@ export class KernelManager {
 		}
 	}
 
-	private startHostRequestFromComm(commId: string, data: unknown): void {
-		if (this.handledHostRequestCommIds.has(commId)) {
-			return;
-		}
-		this.handledHostRequestCommIds.add(commId);
+	private revokeHostRequest(commId: string, _reason: string): void {
+		const controller = this.activeHostRequestControllers.get(commId);
+		if (controller && !controller.signal.aborted) controller.abort();
+	}
 
+	private revokeAllHostRequests(reason: string): void {
+		for (const commId of this.activeHostRequestControllers.keys()) this.revokeHostRequest(commId, reason);
+	}
+
+	/** Close host-request admission before any terminal await can admit fresh authority. */
+	private beginHostRequestShutdown(reason: string): void {
+		this.hostRequestsClosed = true;
+		this.revokeAllHostRequests(reason);
+	}
+
+	private startHostRequestFromComm(commId: string, data: unknown): void {
+		if (this.hostRequestsClosed) return;
+		if (this.handledHostRequestCommIds.has(commId)) return;
+		this.handledHostRequestCommIds.add(commId);
+		const controller = new AbortController();
+		this.activeHostRequestControllers.set(commId, controller);
+		const context = mintHostRequestContext(controller);
 		const task = (async () => {
+			let result: Record<string, unknown>;
 			try {
-				const result = await this.handleHostRequest(data);
-				try {
-					await this.sendCommMessage(commId, { status: "ok", ...result });
-				} catch (replyError) {
-					this.appendKernelDiagnostic(
-						`failed to send host request ok reply for comm ${commId}: ${errorMessage(replyError)}`,
-					);
-				}
+				result = await this.handleHostRequest(data, context);
+				if (context.signal.aborted) throw new Error("host request authority was revoked");
 			} catch (error) {
 				this.appendKernelDiagnostic(`host request failed for comm ${commId}: ${errorMessage(error)}`);
+				// A closed or replaced comm must not receive a stale error from its former request.
+				if (context.signal.aborted || this.activeHostRequestControllers.get(commId) !== controller) return;
 				try {
 					await this.sendCommMessage(commId, { status: "error", error: errorMessage(error) });
 				} catch (replyError) {
@@ -1319,31 +1356,36 @@ export class KernelManager {
 						`failed to send host request error reply for comm ${commId}: ${errorMessage(replyError)}`,
 					);
 				}
+				return;
+			}
+			try {
+				// status goes last so handler payloads cannot override the protocol discriminator.
+				await this.sendCommMessage(commId, { ...result, status: "ok" });
+			} catch (replyError) {
+				this.appendKernelDiagnostic(
+					`failed to send host request ok reply for comm ${commId}: ${errorMessage(replyError)}`,
+				);
 			}
 		})();
 		this.inFlightHostRequests.add(task);
 		void task.finally(() => {
+			controller.abort(); // settlement revokes a context retained by an asynchronous handler.
+			if (this.activeHostRequestControllers.get(commId) === controller)
+				this.activeHostRequestControllers.delete(commId);
 			this.inFlightHostRequests.delete(task);
 		});
 	}
 
-	private async handleHostRequest(data: unknown): Promise<Record<string, unknown>> {
-		if (!isRecord(data)) {
-			throw new Error("host request payload must be an object");
-		}
-		if (typeof data.type !== "string" || data.type.length === 0) {
+	private async handleHostRequest(data: unknown, context: HostRequestContext): Promise<Record<string, unknown>> {
+		if (!isRecord(data)) throw new Error("host request payload must be an object");
+		if (typeof data.type !== "string" || data.type.length === 0)
 			throw new Error("host request payload must have a string type");
-		}
-
 		const handler = this.options.hostHandlers?.[data.type];
-		if (!handler) {
-			throw new Error(`host request type "${data.type}" is not available in this session`);
-		}
-		// Tag the request with the cell that triggered it. A blocking call is still
-		// the in-flight execution; detached spawns (asyncio.create_task) fire after
-		// the scheduling cell goes idle, so fall back to that last cell's source.
+		if (!handler) throw new Error(`host request type "${data.type}" is not available in this session`);
+		// Prove registration provenance before creating the implementation payload.
+		assertHostRequestHandler(handler);
 		const cellSourceCode = this.activeExecution?.code ?? this.lastCellCode;
-		return handler({ ...data, cellSourceCode });
+		return handler({ ...data, cellSourceCode }, context);
 	}
 
 	private async sendCommMessage(commId: string, data: Record<string, unknown>): Promise<void> {
@@ -1362,6 +1404,7 @@ export class KernelManager {
 	}
 
 	private cleanupResources(killSignal: NodeJS.Signals = "SIGTERM"): void {
+		this.beginHostRequestShutdown("kernel resources are being cleaned up");
 		this.clearSnapshotTimer();
 		this.lateSentAgentMessageHandlers.clear();
 		if (this.forkedLivenessTimer) {
@@ -1421,7 +1464,17 @@ export class KernelManager {
 		}
 	}
 
-	async shutdown(opts: { snapshot?: boolean } = {}): Promise<void> {
+	/** Enter the one-way terminal state before any asynchronous teardown work begins. */
+	private enterTerminal(reason: string): void {
+		if (this.terminal) return;
+		this.terminal = true;
+		this.terminalRevision++;
+		this.beginHostRequestShutdown(reason);
+	}
+
+	/** Shutdown implementation shared with restart; unlike public shutdown, it is not terminal. */
+	private async shutdownInternal(opts: { snapshot?: boolean } = {}): Promise<void> {
+		this.beginHostRequestShutdown("kernel is shutting down");
 		if (this.state === "shutdown") {
 			liveKernels.delete(this);
 			this.cleanupResources();
@@ -1450,7 +1503,13 @@ export class KernelManager {
 		this.cleanupResources();
 	}
 
+	async shutdown(opts: { snapshot?: boolean } = {}): Promise<void> {
+		this.enterTerminal("kernel is shutting down");
+		await this.shutdownInternal(opts);
+	}
+
 	async restart(): Promise<void> {
+		const terminalRevision = this.terminalRevision;
 		const prev = this.executionQueue;
 		let resolveNext: () => void = () => {};
 		this.executionQueue = new Promise<void>((r) => {
@@ -1459,7 +1518,11 @@ export class KernelManager {
 		await prev;
 
 		try {
-			await this.shutdown();
+			await this.shutdownInternal();
+			if (this.terminal || terminalRevision !== this.terminalRevision) {
+				throw new Error("Kernel terminated during restart");
+			}
+			this.hostRequestsClosed = false;
 			this.state = "idle";
 			this.kernelStderr = "";
 			await this.start();
@@ -1469,6 +1532,7 @@ export class KernelManager {
 	}
 
 	async kill(): Promise<void> {
+		this.enterTerminal("kernel is being killed");
 		this.state = "shutdown";
 		liveKernels.delete(this);
 		this.cleanupResources("SIGKILL");
@@ -1479,11 +1543,19 @@ export class KernelManager {
 	 * the kernel isn't running or no snapshot target was configured. Never throws.
 	 */
 	async snapshotState(): Promise<SnapshotResult | null> {
+		return this.snapshotStateInternal(false);
+	}
+
+	private async snapshotStateInternal(allowTerminalRunning: boolean): Promise<SnapshotResult | null> {
 		const cfg = this.options.snapshot;
 		if (!cfg || !this.isRunning) return null;
 		const code = buildSnapshotCode(cfg.path, cfg.manifestPath, cfg.maxBytes ?? DEFAULT_SNAPSHOT_MAX_BYTES);
 		try {
-			const r = await this.enqueueExecute(code, { maxOutputChars: SNAPSHOT_MAX_OUTPUT_CHARS, internal: true });
+			const r = await this.enqueueExecute(
+				code,
+				{ maxOutputChars: SNAPSHOT_MAX_OUTPUT_CHARS, internal: true },
+				allowTerminalRunning ? { allowTerminalRunning: true } : undefined,
+			);
 			if (r.status !== "ok") {
 				this.appendKernelDiagnostic(`state snapshot failed: ${r.error?.evalue ?? r.stderr}`);
 				return null;
@@ -1566,7 +1638,7 @@ export class KernelManager {
 			if (timeout && typeof timeout === "object" && "unref" in timeout) timeout.unref();
 		});
 		try {
-			await Promise.race([this.snapshotState().then(() => undefined), guard]);
+			await Promise.race([this.snapshotStateInternal(true).then(() => undefined), guard]);
 		} finally {
 			if (timeout) clearTimeout(timeout);
 		}
@@ -1574,6 +1646,7 @@ export class KernelManager {
 
 	/** Graceful cleanup. Waits briefly for in-flight host request handlers before closing sockets. */
 	dispose(): Promise<void> {
+		this.enterTerminal("kernel is being disposed");
 		return (async () => {
 			// Final namespace flush while the kernel is still live (session end / reload).
 			await this.flushSnapshotForDispose();
@@ -1593,6 +1666,7 @@ export class KernelManager {
 
 	/** Synchronous best-effort cleanup. Safe to call from `process.on('exit')`. */
 	disposeSync(): void {
+		this.enterTerminal("kernel is being disposed");
 		this.state = "shutdown";
 		liveKernels.delete(this);
 		// TODO: replace this best-effort hard-exit path if Node exposes an awaitable process-exit cleanup hook.

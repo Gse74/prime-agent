@@ -22,13 +22,14 @@ interface SupervisorInternals {
 		clientId: string,
 		command: { type: "create"; name?: string; sessionPath?: string },
 	): Promise<WorkerFixture>;
-	assertSupervisorSavedSessionNameAvailable(sessionPath: string, name: string): Promise<void>;
+	assertSupervisorSavedSessionNameAvailable(sessionPath: string, name: string, sessionDir?: string): Promise<void>;
 	assertSavedSiblingNameAvailable(
 		siblings: Array<Record<string, unknown>>,
 		target: Record<string, unknown>,
 		name: string,
 	): void;
 	familyCatalogEntry(summary: SessionSummary): AgentFamilyCatalogEntry;
+	familyCatalogEntries(): Promise<readonly AgentFamilyCatalogEntry[]>;
 	handleCommand(client: object, command: Record<string, unknown>): Promise<unknown>;
 }
 
@@ -41,7 +42,7 @@ interface WorkerFixture {
 		pid: number;
 		authenticationToken: string;
 		ownerClientId?: string;
-		createCommand: { config: { cwd: string } };
+		createCommand: { config: { cwd: string; sessionDir?: string } };
 	};
 	client: {
 		request: ReturnType<typeof vi.fn>;
@@ -313,6 +314,321 @@ describe("daemon supervisor passive subagent topology", () => {
 		);
 	});
 
+	it("fails closed when a saved sibling catalog has conflicting identity or topology", () => {
+		const directory = mkdtempSync(join(tmpdir(), "prime-supervisor-saved-sibling-conflict-"));
+		tempDirs.push(directory);
+		const parentSessionPath = join(directory, "parent.jsonl");
+		const base = {
+			cwd: directory,
+			created: new Date(0),
+			modified: new Date(0),
+			messageCount: 0,
+			firstMessage: "",
+			allMessagesText: "",
+			parentSessionPath,
+			rlmDepth: 1,
+		};
+		const target = { ...base, id: "target", path: join(directory, "target.jsonl") };
+		const sibling = { ...base, id: "sibling", path: join(directory, "sibling.jsonl"), name: "taken" };
+		const supervisor = new DaemonSupervisor(join(directory, "daemon.sock"), {
+			defaultSessionConfig: { agentDir: directory, cwd: directory },
+			descriptorDir: join(directory, "workers"),
+		}) as unknown as SupervisorInternals;
+
+		for (const conflictingSiblings of [
+			[target, { ...sibling, id: target.id }],
+			[target, { ...sibling, path: target.path }],
+			[target, { ...sibling, parentSessionPath: join(directory, "other-parent.jsonl") }],
+			[target, { ...sibling, rlmDepth: 2 }],
+		]) {
+			expect(() => supervisor.assertSavedSiblingNameAvailable(conflictingSiblings, target, "taken")).toThrow(
+				"Saved sibling catalog is structurally ambiguous",
+			);
+		}
+		expect(() => supervisor.assertSavedSiblingNameAvailable([sibling], target, "taken")).toThrow(
+			"Saved sibling catalog does not contain its target",
+		);
+	});
+
+	it("anchors saved sibling relative parents at their own session files", () => {
+		const directory = mkdtempSync(join(tmpdir(), "prime-supervisor-relative-saved-siblings-"));
+		tempDirs.push(directory);
+		const base = {
+			cwd: directory,
+			created: new Date(0),
+			modified: new Date(0),
+			messageCount: 0,
+			firstMessage: "",
+			allMessagesText: "",
+			rlmDepth: 1,
+		};
+		const target = {
+			...base,
+			id: "target",
+			path: join(directory, "children", "target.jsonl"),
+			parentSessionPath: "../parent.jsonl",
+		};
+		const sibling = {
+			...base,
+			id: "sibling",
+			path: join(directory, "children", "nested", "sibling.jsonl"),
+			parentSessionPath: "../../parent.jsonl",
+			name: "taken",
+		};
+		const supervisor = new DaemonSupervisor(join(directory, "daemon.sock"), {
+			defaultSessionConfig: { agentDir: directory, cwd: directory },
+			descriptorDir: join(directory, "workers"),
+		}) as unknown as SupervisorInternals;
+
+		expect(() => supervisor.assertSavedSiblingNameAvailable([target, sibling], target, "available")).not.toThrow();
+		expect(() =>
+			supervisor.assertSavedSiblingNameAvailable(
+				[target, { ...sibling, parentSessionPath: "../other-parent.jsonl" }],
+				target,
+				"available",
+			),
+		).toThrow("Saved sibling catalog is structurally ambiguous");
+	});
+
+	it("uses one canonical saved-sibling reservation for equivalent relative parents during create", async () => {
+		const directory = mkdtempSync(join(tmpdir(), "prime-supervisor-relative-saved-create-reservation-"));
+		tempDirs.push(directory);
+		const base = {
+			cwd: directory,
+			created: new Date(0),
+			modified: new Date(0),
+			messageCount: 0,
+			firstMessage: "",
+			allMessagesText: "",
+			rlmDepth: 1,
+		};
+		const firstPath = join(directory, "children", "first.jsonl");
+		const secondPath = join(directory, "children", "nested", "second.jsonl");
+		const siblings = [
+			{ ...base, id: "first", path: firstPath, parentSessionPath: "../parent.jsonl" },
+			{ ...base, id: "second", path: secondPath, parentSessionPath: "../../parent.jsonl" },
+		];
+		let releaseLaunch!: () => void;
+		const launchGate = new Promise<void>((resolve) => {
+			releaseLaunch = resolve;
+		});
+		const supervisor = new DaemonSupervisor(join(directory, "daemon.sock"), {
+			defaultSessionConfig: { agentDir: directory, cwd: directory },
+			descriptorDir: join(directory, "workers"),
+		}) as unknown as SupervisorInternals;
+		const resident = worker("opened");
+		const launchWorker = vi.fn(async () => {
+			await launchGate;
+			return resident;
+		});
+		Object.assign(supervisor, {
+			catalog: { siblings: vi.fn(async () => siblings) },
+			launchWorker,
+		});
+
+		const first = supervisor.createOrReuseWorker("client", {
+			type: "create",
+			name: "shared",
+			sessionPath: firstPath,
+		});
+		await vi.waitFor(() => expect(launchWorker).toHaveBeenCalledOnce());
+		await expect(
+			supervisor.createOrReuseWorker("client", { type: "create", name: "shared", sessionPath: secondPath }),
+		).rejects.toThrow("an agent of that name already exists at depth 1 under this parent");
+		releaseLaunch();
+		await expect(first).resolves.toBe(resident);
+	});
+
+	it("uses one canonical saved-sibling reservation for equivalent relative parents during rename", async () => {
+		const directory = mkdtempSync(join(tmpdir(), "prime-supervisor-relative-saved-rename-reservation-"));
+		tempDirs.push(directory);
+		const base = {
+			cwd: directory,
+			created: new Date(0),
+			modified: new Date(0),
+			messageCount: 0,
+			firstMessage: "",
+			allMessagesText: "",
+			rlmDepth: 1,
+		};
+		const firstPath = join(directory, "children", "first.jsonl");
+		const secondPath = join(directory, "children", "nested", "second.jsonl");
+		const siblings = [
+			{ ...base, id: "first", path: firstPath, parentSessionPath: "../parent.jsonl" },
+			{ ...base, id: "second", path: secondPath, parentSessionPath: "../../parent.jsonl" },
+		];
+		let releaseRename!: () => void;
+		const renameGate = new Promise<void>((resolve) => {
+			releaseRename = resolve;
+		});
+		const rename = vi.fn(async () => {
+			await renameGate;
+		});
+		const supervisor = new DaemonSupervisor(join(directory, "daemon.sock"), {
+			defaultSessionConfig: { agentDir: directory, cwd: directory },
+			descriptorDir: join(directory, "workers"),
+		}) as unknown as SupervisorInternals;
+		Object.assign(supervisor, { catalog: { siblings: vi.fn(async () => siblings), rename } });
+		const client = { id: "client", attachedActiveSessionIds: new Set<string>() };
+
+		const first = supervisor.handleCommand(client, {
+			type: "rename_saved_session",
+			sessionPath: firstPath,
+			name: "shared",
+		});
+		await vi.waitFor(() => expect(rename).toHaveBeenCalledOnce());
+		await expect(
+			supervisor.handleCommand(client, {
+				type: "rename_saved_session",
+				sessionPath: secondPath,
+				name: "shared",
+			}),
+		).rejects.toThrow("an agent of that name already exists at depth 1 under this parent");
+		releaseRename();
+		await expect(first).resolves.toMatchObject({ success: true });
+	});
+
+	it("shares the active and saved sibling scope reservation across differently located children", async () => {
+		const directory = mkdtempSync(join(tmpdir(), "prime-supervisor-active-saved-scope-reservation-"));
+		tempDirs.push(directory);
+		const activePath = join(directory, "children", "active.jsonl");
+		const savedPath = join(directory, "children", "nested", "saved.jsonl");
+		const active = summary({
+			id: "active-id",
+			sessionId: "active-id",
+			sessionFile: activePath,
+			parentSessionPath: "../parent.jsonl",
+			rlmDepth: 1,
+		});
+		const base = {
+			cwd: directory,
+			created: new Date(0),
+			modified: new Date(0),
+			messageCount: 0,
+			firstMessage: "",
+			allMessagesText: "",
+			rlmDepth: 1,
+		};
+		const saved = { ...base, id: "saved-id", path: savedPath, parentSessionPath: "../../parent.jsonl" };
+		let releaseRename!: () => void;
+		let signalRename!: () => void;
+		const renameGate = new Promise<void>((resolve) => {
+			releaseRename = resolve;
+		});
+		const renameStarted = new Promise<void>((resolve) => {
+			signalRename = resolve;
+		});
+		const rename = vi.fn(async () => {
+			signalRename();
+			await renameGate;
+		});
+		const supervisor = new DaemonSupervisor(join(directory, "daemon.sock"), {
+			defaultSessionConfig: { agentDir: directory, cwd: directory },
+			descriptorDir: join(directory, "workers"),
+		}) as unknown as SupervisorInternals;
+		Object.assign(supervisor, {
+			workers: new Map([["active", worker("active", [active])]]),
+			catalog: { siblings: vi.fn(async () => [saved]), list: vi.fn(async () => [saved]), rename },
+		});
+		const client = { id: "client", attachedActiveSessionIds: new Set<string>() };
+
+		const activeRename = supervisor.handleCommand(client, {
+			type: "rename_saved_session",
+			sessionPath: activePath,
+			name: "shared",
+		});
+		await renameStarted;
+		await expect(
+			supervisor.handleCommand(client, { type: "rename_saved_session", sessionPath: savedPath, name: "shared" }),
+		).rejects.toThrow("an agent of that name already exists at depth 1 under this parent");
+		expect(rename).toHaveBeenCalledOnce();
+		releaseRename();
+		await expect(activeRename).resolves.toMatchObject({ success: true });
+	});
+
+	it("blocks a saved-child launch when an active sibling occupies its canonical scope", async () => {
+		const directory = mkdtempSync(join(tmpdir(), "prime-supervisor-active-saved-create-availability-"));
+		tempDirs.push(directory);
+		const activePath = join(directory, "children", "active.jsonl");
+		const savedPath = join(directory, "children", "nested", "saved.jsonl");
+		const active = summary({
+			id: "active-id",
+			sessionId: "active-id",
+			sessionName: "shared",
+			sessionFile: activePath,
+			parentSessionPath: "../parent.jsonl",
+			rlmDepth: 1,
+		});
+		const saved = {
+			id: "saved-id",
+			path: savedPath,
+			cwd: directory,
+			created: new Date(0),
+			modified: new Date(0),
+			messageCount: 0,
+			firstMessage: "",
+			allMessagesText: "",
+			rlmDepth: 1,
+			parentSessionPath: "../../parent.jsonl",
+		};
+		const launchWorker = vi.fn();
+		const supervisor = new DaemonSupervisor(join(directory, "daemon.sock"), {
+			defaultSessionConfig: { agentDir: directory, cwd: directory },
+			descriptorDir: join(directory, "workers"),
+		}) as unknown as SupervisorInternals;
+		Object.assign(supervisor, {
+			workers: new Map([["active", worker("active", [active])]]),
+			catalog: { siblings: vi.fn(async () => [saved]), list: vi.fn(async () => [saved]) },
+			launchWorker,
+		});
+
+		await expect(
+			supervisor.createOrReuseWorker("client", { type: "create", name: "shared", sessionPath: savedPath }),
+		).rejects.toThrow("an agent of that name already exists at depth 1 under this parent");
+		expect(launchWorker).not.toHaveBeenCalled();
+	});
+
+	it("fails closed before mutation for an active nonroot relative parent without a session file", async () => {
+		const directory = mkdtempSync(join(tmpdir(), "prime-supervisor-unanchored-active-parent-"));
+		tempDirs.push(directory);
+		const sessionPath = join(directory, "child.jsonl");
+		const unanchored = summary({
+			id: "unanchored-id",
+			sessionId: "unanchored-id",
+			parentSessionPath: "../parent.jsonl",
+			rlmDepth: 1,
+		});
+		const saved = {
+			id: "saved-id",
+			path: sessionPath,
+			cwd: directory,
+			created: new Date(0),
+			modified: new Date(0),
+			messageCount: 0,
+			firstMessage: "",
+			allMessagesText: "",
+			rlmDepth: 0,
+		};
+		const rename = vi.fn();
+		const supervisor = new DaemonSupervisor(join(directory, "daemon.sock"), {
+			defaultSessionConfig: { agentDir: directory, cwd: directory },
+			descriptorDir: join(directory, "workers"),
+		}) as unknown as SupervisorInternals;
+		Object.assign(supervisor, {
+			workers: new Map([["unanchored", worker("unanchored", [unanchored])]]),
+			catalog: { siblings: vi.fn(async () => [saved]), list: vi.fn(async () => [saved]), rename },
+		});
+		const client = { id: "client", attachedActiveSessionIds: new Set<string>() };
+
+		await expect(
+			supervisor.handleCommand(client, { type: "rename_saved_session", sessionPath, name: "blocked" }),
+		).rejects.toThrow("Non-root session has an unanchored relative parent path");
+		expect(rename).not.toHaveBeenCalled();
+		expect(() => supervisor.familyCatalogEntry(unanchored)).toThrow(
+			"Non-root session has an unanchored relative parent path",
+		);
+	});
+
 	it("publishes an opening reservation before named create validation awaits", async () => {
 		const directory = mkdtempSync(join(tmpdir(), "prime-supervisor-named-create-race-"));
 		tempDirs.push(directory);
@@ -491,6 +807,7 @@ describe("daemon supervisor passive subagent topology", () => {
 			releaseRename = resolve;
 		});
 		const firstWorker = worker("first", [firstSummary]);
+		firstWorker.descriptor.createCommand.config.sessionDir = join(directory, "custom-sessions");
 		firstWorker.client.request.mockImplementation(async () => {
 			await renameGate;
 			return success(undefined, "rename_saved_session", firstSummary);
@@ -503,10 +820,12 @@ describe("daemon supervisor passive subagent topology", () => {
 		}) as unknown as SupervisorInternals;
 		supervisor.workers.set("first", firstWorker);
 		supervisor.workers.set("second", secondWorker);
+		const siblings = vi.fn(async () => []);
+		const list = vi.fn(async () => []);
 		Object.assign(supervisor, {
 			catalog: {
-				siblings: vi.fn(async () => []),
-				list: vi.fn(async () => []),
+				siblings,
+				list,
 			},
 		});
 		const client = { id: "client", attachedActiveSessionIds: new Set<string>() };
@@ -534,6 +853,8 @@ describe("daemon supervisor passive subagent topology", () => {
 		expect(secondWorker.client.request).not.toHaveBeenCalled();
 		releaseRename();
 		await expect(first).resolves.toMatchObject({ success: true });
+		expect(siblings).not.toHaveBeenCalled();
+		expect(list).toHaveBeenCalledWith(undefined, join(directory, "custom-sessions"));
 	});
 
 	it("serializes same-scope inactive renames across catalog validation and commit", async () => {
@@ -563,9 +884,10 @@ describe("daemon supervisor passive subagent topology", () => {
 			defaultSessionConfig: { agentDir: directory, cwd: directory },
 			descriptorDir: join(directory, "workers"),
 		}) as unknown as SupervisorInternals;
+		const siblings = vi.fn(async () => saved);
 		Object.assign(supervisor, {
 			catalog: {
-				siblings: vi.fn(async () => saved),
+				siblings,
 				rename,
 			},
 		});
@@ -575,6 +897,7 @@ describe("daemon supervisor passive subagent topology", () => {
 			type: "rename_saved_session",
 			sessionPath: firstPath,
 			name: "shared",
+			sessionDir: join(directory, "custom-sessions"),
 		});
 		await vi.waitFor(() => expect(rename).toHaveBeenCalledOnce());
 		await expect(
@@ -582,10 +905,12 @@ describe("daemon supervisor passive subagent topology", () => {
 				type: "rename_saved_session",
 				sessionPath: secondPath,
 				name: "shared",
+				sessionDir: join(directory, "custom-sessions"),
 			}),
 		).rejects.toThrow("an agent of that name already exists at depth 1 under this parent");
 		releaseRename();
 		await expect(first).resolves.toMatchObject({ success: true });
+		expect(siblings).toHaveBeenCalledWith(firstPath, join(directory, "custom-sessions"));
 	});
 
 	it("reserves named child creates by parent scope until worker launch completes", async () => {
@@ -642,6 +967,156 @@ describe("daemon supervisor passive subagent topology", () => {
 		).rejects.toThrow("an agent of that name already exists at depth 1 under this parent");
 		releaseLaunch();
 		await expect(first).resolves.toBe(launched);
+	});
+
+	it("authorizes live depth-two siblings through an artifact-resident parent across workers", async () => {
+		const directory = mkdtempSync(join(tmpdir(), "prime-supervisor-artifact-family-reach-"));
+		tempDirs.push(directory);
+		const parentPath = join(directory, "parent.jsonl");
+		const parent = {
+			id: "artifact-parent",
+			path: parentPath,
+			cwd: directory,
+			created: new Date(0),
+			modified: new Date(0),
+			messageCount: 0,
+			firstMessage: "",
+			allMessagesText: "",
+			rlmDepth: 1,
+		};
+		const source = summary({
+			id: "source-active",
+			activeSessionId: "source-active",
+			sessionId: "source-session",
+			runtimeKind: "subagent",
+			rlmDepth: 2,
+			parentSessionId: parent.id,
+		});
+		const target = summary({
+			id: "target-active",
+			activeSessionId: "target-active",
+			sessionId: "target-session",
+			runtimeKind: "subagent",
+			rlmDepth: 2,
+			parentSessionId: parent.id,
+		});
+		const sourceWorker = worker("source", [source]);
+		const targetWorker = worker("target", [target]);
+		targetWorker.client.requestWorker.mockResolvedValue({
+			type: "response",
+			command: "worker_deliver_message",
+			success: true,
+		} as never);
+		const supervisor = new DaemonSupervisor(join(directory, "daemon.sock"), {
+			defaultSessionConfig: { agentDir: directory, cwd: directory },
+			descriptorDir: join(directory, "workers"),
+		}) as unknown as SupervisorInternals;
+		supervisor.workers.set("source", sourceWorker);
+		supervisor.workers.set("target", targetWorker);
+		Object.assign(supervisor, { catalog: { list: vi.fn(async () => []), family: vi.fn(async () => [parent]) } });
+
+		await expect(
+			supervisor.handleCommand(
+				{ id: "client", attachedActiveSessionIds: new Set<string>() },
+				{
+					id: "message",
+					type: "send_message",
+					agentOrigin: true,
+					fromActiveSessionId: source.activeSessionId,
+					targetActiveSessionId: target.activeSessionId,
+					message: "hello sibling",
+				},
+			),
+		).resolves.toMatchObject({ success: true });
+		expect(targetWorker.client.requestWorker).toHaveBeenCalledWith(
+			expect.objectContaining({ type: "worker_deliver_message", targetActiveSessionId: target.activeSessionId }),
+			expect.any(Number),
+		);
+	});
+
+	it.each([
+		["missing", []],
+		[
+			"malformed",
+			[
+				{
+					id: "artifact-parent",
+					path: join(tmpdir(), "malformed.jsonl"),
+					cwd: "",
+					created: new Date(0),
+					modified: new Date(0),
+					messageCount: 0,
+					firstMessage: "",
+					allMessagesText: "",
+					rlmDepth: 0,
+				},
+			],
+		],
+		[
+			"conflicting",
+			[
+				{
+					id: "artifact-parent",
+					path: join(tmpdir(), "first-parent.jsonl"),
+					cwd: "",
+					created: new Date(0),
+					modified: new Date(0),
+					messageCount: 0,
+					firstMessage: "",
+					allMessagesText: "",
+					rlmDepth: 1,
+				},
+				{
+					id: "artifact-parent",
+					path: join(tmpdir(), "second-parent.jsonl"),
+					cwd: "",
+					created: new Date(0),
+					modified: new Date(0),
+					messageCount: 0,
+					firstMessage: "",
+					allMessagesText: "",
+					rlmDepth: 1,
+				},
+			],
+		],
+	] as const)("denies live depth-two siblings when the artifact parent is %s", async (_kind, parents) => {
+		const directory = mkdtempSync(join(tmpdir(), "prime-supervisor-artifact-family-deny-"));
+		tempDirs.push(directory);
+		const child = (id: string) =>
+			summary({
+				id: `${id}-active`,
+				activeSessionId: `${id}-active`,
+				sessionId: `${id}-session`,
+				runtimeKind: "subagent",
+				rlmDepth: 2,
+				parentSessionId: "artifact-parent",
+			});
+		const source = child("source");
+		const target = child("target");
+		const sourceWorker = worker("source", [source]);
+		const targetWorker = worker("target", [target]);
+		const supervisor = new DaemonSupervisor(join(directory, "daemon.sock"), {
+			defaultSessionConfig: { agentDir: directory, cwd: directory },
+			descriptorDir: join(directory, "workers"),
+		}) as unknown as SupervisorInternals;
+		supervisor.workers.set("source", sourceWorker);
+		supervisor.workers.set("target", targetWorker);
+		Object.assign(supervisor, { catalog: { list: vi.fn(async () => []), family: vi.fn(async () => parents) } });
+
+		await expect(
+			supervisor.handleCommand(
+				{ id: "client", attachedActiveSessionIds: new Set<string>() },
+				{
+					id: "message",
+					type: "send_message",
+					agentOrigin: true,
+					fromActiveSessionId: source.activeSessionId,
+					targetActiveSessionId: target.activeSessionId,
+					message: "hello sibling",
+				},
+			),
+		).rejects.toThrow("Agent reach is limited to parent, siblings, and children");
+		expect(targetWorker.client.requestWorker).not.toHaveBeenCalled();
 	});
 
 	it("retains passive worker summaries but syncs only roots to cross-worker peer maps", async () => {

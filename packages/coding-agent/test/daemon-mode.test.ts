@@ -8,6 +8,7 @@ import { describe, expect, it, vi } from "vitest";
 import {
 	AGENT_FAMILY_REACH_ERROR,
 	type AgentSessionMessageController,
+	assertAgentFamilyReach,
 	DEFAULT_AGENT_MESSAGE_MAX_CHARS,
 	sessionNameReservationKey,
 } from "../src/core/agent-messages.js";
@@ -19,7 +20,7 @@ import {
 	createDefaultRlmSubagentSessionName,
 	type SubagentRuntimeHost,
 } from "../src/core/rlm-runtime.js";
-import { canonicalSessionPath } from "../src/core/session-lease.js";
+import { acquireSessionLease, canonicalSessionPath } from "../src/core/session-lease.js";
 import { readSessionInfo, type SessionInfo, SessionManager } from "../src/core/session-manager.js";
 import type { ActiveSessionState, DaemonSocketClient } from "../src/modes/daemon/active-session-state.js";
 import {
@@ -46,6 +47,54 @@ import type { SessionSummary } from "../src/modes/daemon/daemon-session-list.js"
 import { DAEMON_WORKER_SUPERVISOR_SOCKET_ENV } from "../src/modes/daemon/daemon-worker-protocol.js";
 
 describe("daemon mode helpers", () => {
+	const emptySavedSessionsDir = join(tmpdir(), `prime-agent-daemon-tests-no-saved-sessions-${process.pid}`);
+	const useResidentCatalog = (daemon: AgentDaemon) => {
+		const internals = daemon as unknown as {
+			sessions: Map<string, ActiveSessionState>;
+			agentFamilyCatalogEntries?: () => Promise<
+				readonly import("../src/core/agent-messages.js").AgentFamilyCatalogEntry[]
+			>;
+		};
+		internals.agentFamilyCatalogEntries = async () =>
+			Object.freeze(
+				[...internals.sessions.values()].map((state) => {
+					const session = state.runtime.session;
+					const metadata = state.runtime.metadata;
+					const parentSessionId =
+						metadata.parentSessionId ??
+						(metadata.parentActiveSessionId
+							? internals.sessions.get(metadata.parentActiveSessionId)?.runtime.session.sessionId
+							: undefined);
+					return {
+						id: session.sessionId,
+						depth: session.rlmDepth ?? 0,
+						status: "running" as const,
+						...(parentSessionId ? { parentSessionId } : {}),
+						...(session.sessionFile ? { sessionPath: session.sessionFile } : {}),
+					};
+				}),
+			);
+	};
+
+	const installDeterministicAgentFamilyCatalog = (internals: object, states: readonly ActiveSessionState[]) => {
+		const catalogTarget = internals as {
+			agentFamilyCatalogEntries?: () => Promise<
+				readonly import("../src/core/agent-messages.js").AgentFamilyCatalogEntry[]
+			>;
+		};
+		catalogTarget.agentFamilyCatalogEntries = vi.fn(async () =>
+			Object.freeze(
+				states.map((state) => ({
+					id: state.runtime.session.sessionId,
+					depth: state.runtime.session.rlmDepth ?? 0,
+					status: "running" as const,
+					...(state.runtime.metadata.parentSessionId
+						? { parentSessionId: state.runtime.metadata.parentSessionId }
+						: {}),
+				})),
+			),
+		);
+	};
 	it("preserves envelope client identity while registering prompt admission", () => {
 		const daemon = new AgentDaemon("/tmp/unused-daemon.sock", {
 			defaultSessionConfig: { agentDir: "/tmp", cwd: "/tmp" },
@@ -85,9 +134,13 @@ describe("daemon mode helpers", () => {
 		expect(setSessionName).toHaveBeenCalledOnce();
 	});
 
-	it("treats a depth-zero fork as a sibling of another root", () => {
+	it("treats a depth-zero fork as a sibling of another root", async () => {
 		const daemon = new AgentDaemon("/tmp/prime-agent-fork-family.sock", {
-			defaultSessionConfig: { agentDir: "/tmp", cwd: "/tmp" },
+			defaultSessionConfig: {
+				agentDir: "/tmp",
+				cwd: "/tmp",
+				sessionDir: emptySavedSessionsDir,
+			},
 			createRuntime: vi.fn(),
 		});
 		const fork = makeState("fork");
@@ -103,7 +156,10 @@ describe("daemon mode helpers", () => {
 				sessionId: "session-fork",
 				sessionFile: "/tmp/fork.jsonl",
 				rlmDepth: 0,
-				sessionManager: { getHeader: () => ({ parentSession: "/tmp/fork-origin.jsonl" }) },
+				sessionManager: {
+					getHeader: () => ({ parentSession: "/tmp/fork-origin.jsonl" }),
+					getSessionArtifactDir: () => undefined,
+				},
 			},
 		} as never;
 		const root = makeState("root");
@@ -114,20 +170,33 @@ describe("daemon mode helpers", () => {
 				sessionId: "session-root",
 				sessionFile: "/tmp/root.jsonl",
 				rlmDepth: 0,
+				sessionManager: { getSessionArtifactDir: () => undefined },
 			},
 		} as never;
 		const internals = daemon as unknown as {
+			sessions: Map<string, ActiveSessionState>;
 			agentFamilyEntry(state: ActiveSessionState): {
 				parentSessionId?: string;
 				parentSessionPath?: string;
 			};
+			agentFamilyCatalogEntries(): Promise<
+				readonly import("../src/core/agent-messages.js").AgentFamilyCatalogEntry[]
+			>;
 			isAgentFamilyReachable(current: ActiveSessionState, target: ActiveSessionState): boolean;
 		};
+		internals.sessions.set(fork.activeSessionId, fork);
+		internals.sessions.set(root.activeSessionId, root);
 
 		expect(internals.agentFamilyEntry(fork)).not.toHaveProperty("parentSessionId");
 		expect(internals.agentFamilyEntry(fork)).not.toHaveProperty("parentSessionPath");
 		expect(internals.isAgentFamilyReachable(root, fork)).toBe(true);
 		expect(internals.isAgentFamilyReachable(fork, root)).toBe(true);
+		const catalog = await internals.agentFamilyCatalogEntries();
+		const forkEntry = catalog.find((entry) => entry.id === "session-fork");
+		const rootEntry = catalog.find((entry) => entry.id === "session-root");
+		expect(forkEntry).toEqual(expect.objectContaining({ depth: 0 }));
+		expect(forkEntry).not.toHaveProperty("parentSessionPath");
+		expect(assertAgentFamilyReach(rootEntry!, forkEntry!, catalog)).toBe("sibling");
 	});
 
 	it("finds only direct child active sessions", () => {
@@ -241,6 +310,7 @@ describe("daemon mode helpers", () => {
 		};
 		internals.sessions.set(fromState.activeSessionId, fromState);
 		internals.sessions.set(targetState.activeSessionId, targetState);
+		installDeterministicAgentFamilyCatalog(internals, [fromState, targetState]);
 
 		const send = internals.sendAgentSessionMessage({
 			targetSelector: targetState.activeSessionId,
@@ -248,8 +318,9 @@ describe("daemon mode helpers", () => {
 			fromState,
 			origin: "agent",
 		});
-		await Promise.resolve();
-		await Promise.resolve();
+		for (let attempt = 0; attempt < 200 && acceptAgentMessagePrompt.mock.calls.length === 0; attempt++) {
+			await Promise.resolve();
+		}
 
 		expect(acceptAgentMessagePrompt).toHaveBeenCalledOnce();
 		resolvePrompt();
@@ -485,6 +556,69 @@ describe("daemon mode helpers", () => {
 		}
 	});
 
+	it("fails closed for malformed remote peer topology on daemon ACL surfaces", async () => {
+		const daemon = new AgentDaemon("/tmp/prime-agent-malformed-remote-family.sock", {
+			defaultSessionConfig: { agentDir: "/tmp", cwd: "/tmp" },
+			createRuntime: vi.fn(),
+		});
+		const root = makeState("root");
+		root.runtime = {
+			...root.runtime,
+			cwd: "/tmp",
+			metadata: { kind: "top-level", createdAt: 1 },
+			session: {
+				sessionId: "session-root",
+				sessionName: "root",
+				rlmDepth: 0,
+				isStreaming: false,
+				isSessionActive: false,
+				unfinishedActionCount: 0,
+				messages: [],
+				sessionActions: { queuedCount: 0, steering: [], followUps: [] },
+				hasRunningRlmChildren: () => false,
+				sessionManager: { getSessionArtifactDir: () => undefined },
+			},
+		} as never;
+		const internals = daemon as unknown as {
+			sessions: Map<string, ActiveSessionState>;
+			remoteAgentPeers: Map<string, Record<string, unknown>>;
+			createAgentMessageController(
+				getCurrentState: () => ActiveSessionState | undefined,
+			): AgentSessionMessageController;
+			createAgentObserveController(getCurrentState: () => ActiveSessionState): AgentObserveController;
+		};
+		internals.sessions.set(root.activeSessionId, root);
+		const listAll = vi.spyOn(SessionManager, "listAll").mockResolvedValue([]);
+		try {
+			for (const malformed of [
+				{ rlmDepth: 0, parentSessionId: "session-root" },
+				{ rlmDepth: -1 },
+				{ rlmDepth: 1 },
+			]) {
+				internals.remoteAgentPeers.clear();
+				internals.remoteAgentPeers.set("malformed-peer", {
+					activeSessionId: "malformed-peer",
+					sessionId: "session-malformed-peer",
+					sessionName: "malformed-peer",
+					runtimeKind: "subagent",
+					cwd: "/tmp/remote",
+					isStreaming: false,
+					unfinishedActionCount: 0,
+					...malformed,
+				});
+				const messaging = internals.createAgentMessageController(() => root);
+				const observe = internals.createAgentObserveController(() => root);
+				await expect(messaging.roster!()).rejects.toThrow(AGENT_FAMILY_REACH_ERROR);
+				await expect(messaging.sendAgentMessage({ target: "malformed-peer", message: "no" })).rejects.toThrow(
+					AGENT_FAMILY_REACH_ERROR,
+				);
+				await expect(observe.listAgents()).rejects.toThrow(AGENT_FAMILY_REACH_ERROR);
+			}
+		} finally {
+			listAll.mockRestore();
+		}
+	});
+
 	it("canonicalizes symlinked paths in the family catalog and name reservations", async () => {
 		const tempDir = mkdtempSync(join(tmpdir(), "prime-agent-family-catalog-paths-"));
 		try {
@@ -621,6 +755,7 @@ describe("daemon mode helpers", () => {
 		internals.sessions.set(parentState.activeSessionId, parentState);
 		// A successfully completed RLM child remains idle in this daemon registry.
 		internals.sessions.set(subagentState.activeSessionId, subagentState);
+		installDeterministicAgentFamilyCatalog(internals, [parentState, subagentState]);
 
 		const controller = internals.createAgentMessageController(() => parentState);
 		const subagentSummary = (await controller.listAgents()).agents.find(
@@ -665,7 +800,10 @@ describe("daemon mode helpers", () => {
 		let internals: {
 			sessions: Map<string, ActiveSessionState>;
 			closeSession: (state: ActiveSessionState, reason: "completed" | "killed") => Promise<void>;
-			recordRlmSubagentDeletion(parentState: ActiveSessionState, childId: string): Promise<void>;
+			recordRlmSubagentDeletion(
+				parentState: ActiveSessionState,
+				childId: string,
+			): Promise<"absent" | "tombstoned" | "unknown">;
 			createSubagentRuntimeHost(parentState: ActiveSessionState): SubagentRuntimeHost;
 		};
 		const closeSession = vi.fn(async (state: ActiveSessionState) => {
@@ -675,7 +813,7 @@ describe("daemon mode helpers", () => {
 		internals.sessions.set(parentState.activeSessionId, parentState);
 		internals.sessions.set(childState.activeSessionId, childState);
 		internals.closeSession = closeSession;
-		const recordDeletion = vi.fn(async () => undefined);
+		const recordDeletion = vi.fn(async () => "tombstoned" as const);
 		internals.recordRlmSubagentDeletion = recordDeletion;
 
 		await internals
@@ -696,13 +834,15 @@ describe("daemon mode helpers", () => {
 				{ id: "child-1" } as CreateRlmSubagentRuntimeOptions,
 				"cancelled",
 			);
-		expect(recordDeletion).toHaveBeenCalledWith(parentState, "child-1");
+		expect(recordDeletion).toHaveBeenCalledWith(parentState, "child-1", undefined, childState.runtime.session);
 		expect(recordDeletion.mock.invocationCallOrder[0]).toBeLessThan(closeSession.mock.invocationCallOrder[1]!);
-		expect(closeSession).toHaveBeenLastCalledWith(childState, "killed");
+		expect(closeSession).toHaveBeenLastCalledWith(childState, "killed", false);
 		expect(internals.sessions.has(childState.activeSessionId)).toBe(false);
 
-		// A registry failure must not strand the cancelled child as a stale resident session.
+		// A registry failure is precommit: keep the live incarnation resident and
+		// addressable so a later owner can retry the durable tombstone and close once.
 		internals.sessions.set(childState.activeSessionId, childState);
+		const closeCountBeforeFailure = closeSession.mock.calls.length;
 		internals.recordRlmSubagentDeletion = vi.fn(async () => {
 			throw new Error("registry write failed");
 		});
@@ -714,9 +854,754 @@ describe("daemon mode helpers", () => {
 					{ id: "child-1" } as CreateRlmSubagentRuntimeOptions,
 					"cancelled",
 				),
-		).rejects.toThrow("registry write failed");
-		expect(closeSession).toHaveBeenLastCalledWith(childState, "killed");
+		).rejects.toMatchObject({ name: "RlmSubagentHostDeletionError", phase: "precommit" });
+		expect(closeSession).toHaveBeenCalledTimes(closeCountBeforeFailure);
+		expect(internals.sessions.get(childState.activeSessionId)).toBe(childState);
+
+		const retryDeletion = vi.fn(async () => "tombstoned" as const);
+		internals.recordRlmSubagentDeletion = retryDeletion;
+		await expect(
+			internals
+				.createSubagentRuntimeHost(parentState)
+				.releaseRlmSubagentRuntime?.(
+					{ session: childState.runtime.session },
+					{ id: "child-1" } as CreateRlmSubagentRuntimeOptions,
+					"cancelled",
+				),
+		).resolves.toEqual({ deletionDurability: "tombstoned" });
+		expect(retryDeletion).toHaveBeenCalledOnce();
+		expect(closeSession).toHaveBeenCalledTimes(closeCountBeforeFailure + 1);
+		expect(closeSession).toHaveBeenLastCalledWith(childState, "killed", false);
 		expect(internals.sessions.has(childState.activeSessionId)).toBe(false);
+	});
+
+	it("reports a stale old release after a same-id daemon republish without touching the replacement", async () => {
+		const daemon = new AgentDaemon("/tmp/prime-agent-daemon-stale-release-test.sock", {
+			defaultSessionConfig: { agentDir: "/tmp", cwd: "/tmp" },
+			createRuntime: vi.fn(),
+		});
+		const parentState = makeState("parent-stale-release");
+		const replacementState = makeState("replacement-stale-release", parentState.activeSessionId);
+		const sessionDir = "/tmp/recycled-release-child-directory";
+		const oldSession = { sessionFile: `${sessionDir}/old.jsonl`, sessionId: "old-release-session" };
+		const replacementSession = {
+			sessionFile: `${sessionDir}/replacement.jsonl`,
+			sessionId: "replacement-release-session",
+		};
+		replacementState.runtime = {
+			...replacementState.runtime,
+			metadata: {
+				kind: "subagent",
+				createdAt: 1,
+				parentActiveSessionId: parentState.activeSessionId,
+				rlmChildId: "recycled-release-child",
+				sessionDir,
+			},
+			session: replacementSession,
+		} as never;
+		const internals = daemon as unknown as {
+			sessions: Map<string, ActiveSessionState>;
+			closeSession: ReturnType<typeof vi.fn>;
+			recordRlmSubagentDeletion: ReturnType<typeof vi.fn>;
+			createSubagentRuntimeHost(parent: ActiveSessionState): SubagentRuntimeHost;
+		};
+		internals.sessions.set(parentState.activeSessionId, parentState);
+		internals.sessions.set(replacementState.activeSessionId, replacementState);
+		internals.closeSession = vi.fn(async () => {});
+		internals.recordRlmSubagentDeletion = vi.fn(async () => "tombstoned" as const);
+
+		await expect(
+			internals
+				.createSubagentRuntimeHost(parentState)
+				.releaseRlmSubagentRuntime?.(
+					{ session: oldSession } as never,
+					{ id: "recycled-release-child", sessionDir } as CreateRlmSubagentRuntimeOptions,
+					"cancelled",
+				),
+		).resolves.toEqual({ deletionDurability: "stale" });
+		expect(internals.recordRlmSubagentDeletion).not.toHaveBeenCalled();
+		expect(internals.closeSession).not.toHaveBeenCalled();
+		expect(internals.sessions.get(replacementState.activeSessionId)).toBe(replacementState);
+	});
+
+	it("reports a stale old delete before registry or job mutation, then deletes the exact replacement", async () => {
+		const daemon = new AgentDaemon("/tmp/prime-agent-daemon-stale-delete-test.sock", {
+			defaultSessionConfig: { agentDir: "/tmp", cwd: "/tmp" },
+			createRuntime: vi.fn(),
+		});
+		const parentState = makeState("parent-stale-delete");
+		const replacementState = makeState("replacement-stale-delete", parentState.activeSessionId);
+		const sessionDir = "/tmp/recycled-delete-child-directory";
+		const oldSession = { sessionFile: `${sessionDir}/old.jsonl`, sessionId: "old-delete-session" };
+		const replacementSession = {
+			sessionFile: `${sessionDir}/replacement.jsonl`,
+			sessionId: "replacement-delete-session",
+		};
+		replacementState.runtime = {
+			...replacementState.runtime,
+			metadata: {
+				kind: "subagent",
+				createdAt: 1,
+				parentActiveSessionId: parentState.activeSessionId,
+				rlmChildId: "recycled-delete-child",
+				sessionDir,
+			},
+			session: replacementSession,
+		} as never;
+		const internals = daemon as unknown as {
+			sessions: Map<string, ActiveSessionState>;
+			closeSession: ReturnType<typeof vi.fn>;
+			recordRlmSubagentDeletion: ReturnType<typeof vi.fn>;
+			readLatestRlmSubagentRegistry: ReturnType<typeof vi.fn>;
+			cancelScheduledJobsForSessionFile: ReturnType<typeof vi.fn>;
+			createSubagentRuntimeHost(parent: ActiveSessionState): SubagentRuntimeHost;
+		};
+		internals.sessions.set(parentState.activeSessionId, parentState);
+		internals.sessions.set(replacementState.activeSessionId, replacementState);
+		internals.closeSession = vi.fn(async (state: ActiveSessionState) => {
+			internals.sessions.delete(state.activeSessionId);
+		});
+		internals.recordRlmSubagentDeletion = vi.fn(async () => "tombstoned" as const);
+		internals.readLatestRlmSubagentRegistry = vi.fn(async () => [
+			{
+				childId: "recycled-delete-child",
+				sessionDir,
+				sessionFile: replacementSession.sessionFile,
+				sessionId: replacementSession.sessionId,
+			},
+		]);
+		internals.cancelScheduledJobsForSessionFile = vi.fn();
+		const host = internals.createSubagentRuntimeHost(parentState);
+
+		await expect(host.deleteRlmSubagentRuntime("recycled-delete-child", oldSession as never)).resolves.toEqual({
+			deletionDurability: "stale",
+		});
+		expect(internals.readLatestRlmSubagentRegistry).not.toHaveBeenCalled();
+		expect(internals.recordRlmSubagentDeletion).not.toHaveBeenCalled();
+		expect(internals.closeSession).not.toHaveBeenCalled();
+		expect(internals.cancelScheduledJobsForSessionFile).not.toHaveBeenCalled();
+		expect(internals.sessions.get(replacementState.activeSessionId)).toBe(replacementState);
+
+		await expect(
+			host.deleteRlmSubagentRuntime("recycled-delete-child", replacementSession as never, {
+				childId: "recycled-delete-child",
+				sessionDir,
+				sessionFile: replacementSession.sessionFile,
+				sessionId: replacementSession.sessionId,
+				generation: 1,
+				assertCurrent: vi.fn(),
+			}),
+		).resolves.toEqual({ deletionDurability: "tombstoned" });
+		expect(internals.recordRlmSubagentDeletion).toHaveBeenCalledOnce();
+		expect(internals.closeSession).toHaveBeenCalledWith(replacementState, "killed", false);
+		expect(internals.cancelScheduledJobsForSessionFile).toHaveBeenCalledWith(replacementSession.sessionFile);
+		expect(internals.sessions.has(replacementState.activeSessionId)).toBe(false);
+	});
+
+	it("classifies scheduler failure after a daemon tombstone as postcommit", async () => {
+		const daemon = new AgentDaemon("/tmp/prime-agent-daemon-postcommit-test.sock", {
+			defaultSessionConfig: { agentDir: "/tmp", cwd: "/tmp" },
+			createRuntime: vi.fn(),
+		});
+		const parentState = makeState("parent-postcommit");
+		const childState = makeState("child-postcommit", parentState.activeSessionId);
+		const sessionDir = "/tmp/postcommit-child";
+		const session = { sessionFile: `${sessionDir}/child.jsonl` };
+		childState.runtime = {
+			...childState.runtime,
+			metadata: {
+				kind: "subagent",
+				createdAt: 1,
+				parentActiveSessionId: parentState.activeSessionId,
+				rlmChildId: "postcommit-child",
+				sessionDir,
+			},
+			session,
+		} as never;
+		const internals = daemon as unknown as {
+			sessions: Map<string, ActiveSessionState>;
+			closeSession: ReturnType<typeof vi.fn>;
+			recordRlmSubagentDeletion: ReturnType<typeof vi.fn>;
+			readLatestRlmSubagentRegistry: ReturnType<typeof vi.fn>;
+			cancelScheduledJobsForSessionFile: ReturnType<typeof vi.fn>;
+			createSubagentRuntimeHost(parent: ActiveSessionState): SubagentRuntimeHost;
+		};
+		internals.sessions.set(childState.activeSessionId, childState);
+		internals.closeSession = vi.fn(async () => {});
+		internals.recordRlmSubagentDeletion = vi.fn(async () => "tombstoned" as const);
+		internals.readLatestRlmSubagentRegistry = vi.fn(async () => [
+			{ childId: "postcommit-child", sessionDir, sessionFile: session.sessionFile },
+		]);
+		internals.cancelScheduledJobsForSessionFile = vi.fn(() => {
+			throw new Error("scheduler cleanup failed");
+		});
+
+		await expect(
+			internals
+				.createSubagentRuntimeHost(parentState)
+				.deleteRlmSubagentRuntime("postcommit-child", session as never),
+		).rejects.toMatchObject({ name: "RlmSubagentHostDeletionError", phase: "tombstoned" });
+		expect(internals.recordRlmSubagentDeletion).toHaveBeenCalledOnce();
+		expect(internals.closeSession).toHaveBeenCalledOnce();
+	});
+
+	it("reports durable retention only for actual daemon deletion tombstones", async () => {
+		const tempDir = mkdtempSync(join(tmpdir(), "prime-agent-daemon-release-ownership-"));
+		try {
+			const fixture = makePersistedRlmDaemonFixture(tempDir);
+			const internals = fixture.daemon as unknown as {
+				sessions: Map<string, ActiveSessionState>;
+				createRuntime(command: Extract<DaemonCommand, { type: "create" }>): Promise<ActiveSessionState>;
+				createRlmSubagentRuntime(
+					parentState: ActiveSessionState,
+					options: CreateRlmSubagentRuntimeOptions,
+				): Promise<ActiveSessionState["runtime"]>;
+				createSubagentRuntimeHost(parentState: ActiveSessionState): SubagentRuntimeHost;
+				appendRlmSubagentRegistryEntry(parentState: ActiveSessionState, entry: { status: string }): boolean;
+			};
+			const parentState = await internals.createRuntime({ type: "create", sessionPath: fixture.parentSessionFile });
+			Object.assign(parentState.runtime.session, {
+				isSessionActive: false,
+				isStreaming: false,
+				isCompacting: false,
+				isBashRunning: false,
+				state: { pendingToolCalls: new Set(), streamingMessage: undefined },
+				thinkingLevel: "off",
+				hasRunningRlmChildren: () => false,
+				getSessionActionSnapshot: () => ({ queuedCount: 0, steering: [], followUps: [] }),
+			});
+			const optionsFor = (id: string): CreateRlmSubagentRuntimeOptions => ({
+				parentSession: parentState.runtime.session,
+				id,
+				prompt: `release ${id}`,
+				sessionName: id,
+				sessionDir: join(fixture.parentArtifactDir, id),
+				model: { provider: "test", id: "model" } as Model<Api>,
+				thinkingLevel: "off",
+				serviceTier: null,
+				scopedModels: [],
+				activeToolNames: [],
+				customTools: [],
+				includeGoals: false,
+				includeCompactSkill: false,
+				rlmDepth: 1,
+				rlmMaxDepth: 4,
+				rlmParentNodeId: id,
+			});
+			const host = internals.createSubagentRuntimeHost(parentState);
+			const registryPath = join(fixture.parentArtifactDir, "rlm-subagents.jsonl");
+			const validHistoryEntry = JSON.parse(readFileSync(registryPath, "utf8")) as Record<string, unknown>;
+
+			// A real resident child with its row removed has no durable owner. The host
+			// still closes it, and explicitly proves the artifact is absent.
+			const noRowOptions = optionsFor("release-no-row");
+			const noRowRuntime = await internals.createRlmSubagentRuntime(parentState, noRowOptions);
+			writeFileSync(
+				registryPath,
+				`${readFileSync(registryPath, "utf8")
+					.split("\n")
+					.filter((line) => !line.includes('"childId":"release-no-row"'))
+					.filter(Boolean)
+					.join("\n")}\n`,
+			);
+			await expect(host.releaseRlmSubagentRuntime?.(noRowRuntime, noRowOptions, "cancelled")).resolves.toEqual({
+				deletionDurability: "absent",
+			});
+			expect([...internals.sessions.values()].some((state) => state.runtime.session === noRowRuntime.session)).toBe(
+				false,
+			);
+
+			// The ordinary daemon append/fsync path records the tombstone before close.
+			const retainedOptions = optionsFor("release-tombstoned");
+			const retainedRuntime = await internals.createRlmSubagentRuntime(parentState, retainedOptions);
+			await expect(host.releaseRlmSubagentRuntime?.(retainedRuntime, retainedOptions, "cancelled")).resolves.toEqual(
+				{
+					deletionDurability: "tombstoned",
+				},
+			);
+			expect(readFileSync(registryPath, "utf8")).toContain('"childId":"release-tombstoned"');
+			expect(readFileSync(registryPath, "utf8")).toContain('"status":"deleted"');
+
+			// Every historical line is authority-sensitive: an unrelated syntactically
+			// valid but schema-truncated row makes release durability unknown rather
+			// than authorizing artifact removal as if the child were absent.
+			for (const [label, patch] of [
+				["missing-parent-session-id", { parentSessionId: undefined }],
+				["missing-created-at", { createdAt: undefined }],
+				["missing-updated-at", { updatedAt: undefined }],
+				["malformed-model", { model: { provider: "test" } }],
+			] as const) {
+				const options = optionsFor(`release-${label}`);
+				const runtime = await internals.createRlmSubagentRuntime(parentState, options);
+				writeFileSync(
+					registryPath,
+					`${JSON.stringify(validHistoryEntry)}\n${JSON.stringify({
+						...validHistoryEntry,
+						childId: `unrelated-${label}`,
+						...patch,
+					})}\n`,
+				);
+				await expect(host.releaseRlmSubagentRuntime?.(runtime, options, "cancelled")).rejects.toMatchObject({
+					name: "RlmSubagentHostDeletionError",
+					phase: "precommit",
+				});
+				expect([...internals.sessions.values()].some((state) => state.runtime.session === runtime.session)).toBe(
+					true,
+				);
+				expect(existsSync(options.sessionDir)).toBe(true);
+			}
+
+			// Restore complete history so this control reaches the append boundary.
+			writeFileSync(registryPath, `${JSON.stringify(validHistoryEntry)}\n`);
+
+			// A deterministic append/fsync failure likewise closes the real resident
+			// runtime but leaves durable ownership unknown, so the caller retains it.
+			const failedOptions = optionsFor("release-write-failed");
+			const failedRuntime = await internals.createRlmSubagentRuntime(parentState, failedOptions);
+			const append = vi.spyOn(internals, "appendRlmSubagentRegistryEntry").mockReturnValue(false);
+			await expect(
+				host.releaseRlmSubagentRuntime?.(failedRuntime, failedOptions, "cancelled"),
+			).rejects.toMatchObject({
+				name: "RlmSubagentHostDeletionError",
+				phase: "precommit",
+			});
+			expect(append).toHaveBeenCalledWith(parentState, expect.objectContaining({ status: "deleted" }));
+			expect([...internals.sessions.values()].some((state) => state.runtime.session === failedRuntime.session)).toBe(
+				true,
+			);
+
+			// A malformed registry history cannot prove that a child is absent.
+			const malformedOptions = optionsFor("release-malformed");
+			const malformedRuntime = await internals.createRlmSubagentRuntime(parentState, malformedOptions);
+			writeFileSync(registryPath, `${readFileSync(registryPath, "utf8")}not-json\n`);
+			await expect(
+				host.releaseRlmSubagentRuntime?.(malformedRuntime, malformedOptions, "cancelled"),
+			).rejects.toMatchObject({ name: "RlmSubagentHostDeletionError", phase: "precommit" });
+			expect(
+				[...internals.sessions.values()].some((state) => state.runtime.session === malformedRuntime.session),
+			).toBe(true);
+
+			// An unreadable registry has the same fail-closed result, rather than
+			// treating the missing child row as authority to remove artifacts.
+			append.mockRestore();
+			const readFaultOptions = optionsFor("release-read-fault");
+			const readFaultRuntime = await internals.createRlmSubagentRuntime(parentState, readFaultOptions);
+			rmSync(registryPath);
+			mkdirSync(registryPath);
+			await expect(
+				host.releaseRlmSubagentRuntime?.(readFaultRuntime, readFaultOptions, "cancelled"),
+			).rejects.toMatchObject({ name: "RlmSubagentHostDeletionError", phase: "precommit" });
+			expect(
+				[...internals.sessions.values()].some((state) => state.runtime.session === readFaultRuntime.session),
+			).toBe(true);
+		} finally {
+			rmSync(tempDir, { recursive: true, force: true });
+		}
+	});
+
+	it("fails closed for incomplete or passive deletion and upgrades only an exact resident legacy row", async () => {
+		const tempDir = mkdtempSync(join(tmpdir(), "prime-agent-daemon-resident-deletion-"));
+		try {
+			const fixture = makePersistedRlmDaemonFixture(tempDir);
+			const internals = fixture.daemon as unknown as {
+				createRuntime(command: Extract<DaemonCommand, { type: "create" }>): Promise<ActiveSessionState>;
+				createSubagentRuntimeHost(parent: ActiveSessionState): SubagentRuntimeHost;
+				closeSession(state: ActiveSessionState, reason: "killed", allowPassivation: false): Promise<void>;
+				recordRlmSubagentDeletion(
+					parentState: ActiveSessionState,
+					childId: string,
+					authority?: { assertCurrent(): void; childId?: string; sessionDir?: string },
+					residentSession?: ActiveSessionState["runtime"]["session"],
+				): Promise<"absent" | "tombstoned" | "unknown">;
+			};
+			const parent = await internals.createRuntime({ type: "create", sessionPath: fixture.parentSessionFile });
+			const child = await internals.createRuntime({ type: "create", sessionPath: fixture.childSessionFile });
+			const registryPath = join(fixture.parentArtifactDir, "rlm-subagents.jsonl");
+			const modern = readFileSync(registryPath, "utf8");
+			const host = internals.createSubagentRuntimeHost(parent);
+			const close = vi.spyOn(internals, "closeSession");
+			const incompleteAuthority = {
+				childId: fixture.childId,
+				sessionDir: fixture.childSessionDir,
+				generation: 1,
+				assertCurrent: () => {},
+			};
+
+			// The public host path must fail before both tombstone append and resident close.
+			await expect(
+				host.deleteRlmSubagentRuntime(fixture.childId, child.runtime.session, incompleteAuthority),
+			).rejects.toMatchObject({ name: "RlmSubagentHostDeletionError", phase: "precommit" });
+			expect(close).not.toHaveBeenCalled();
+			expect(readFileSync(registryPath, "utf8")).toBe(modern);
+
+			// A coordinator-shaped request that omits either incarnation fence must
+			// not use a matching resident object as a fallback authorization.
+			await expect(
+				internals.recordRlmSubagentDeletion(
+					parent,
+					fixture.childId,
+					{
+						childId: fixture.childId,
+						sessionDir: fixture.childSessionDir,
+						assertCurrent: () => {},
+					},
+					child.runtime.session,
+				),
+			).resolves.toBe("unknown");
+			expect(readFileSync(registryPath, "utf8")).toBe(modern);
+
+			// A passive authority-free request has no incarnation proof and cannot
+			// turn a valid current registry record into a destructive append.
+			await expect(internals.recordRlmSubagentDeletion(parent, fixture.childId)).resolves.toBe("unknown");
+			expect(readFileSync(registryPath, "utf8")).toBe(modern);
+
+			// In contrast, a complete registry read can prove a no-row request is
+			// already absent without inventing an incarnation authority. Existing
+			// rows above remain fail-closed.
+			await expect(host.deleteRlmSubagentRuntime("missing-child")).resolves.toEqual({
+				deletionDurability: "absent",
+			});
+			await expect(
+				host.deleteRlmSubagentRuntime("missing-child", undefined, {
+					childId: "missing-child",
+					sessionDir: join(tempDir, "stale-missing-child"),
+					generation: 1,
+					assertCurrent: () => {},
+				}),
+			).resolves.toEqual({ deletionDurability: "absent" });
+			expect(readFileSync(registryPath, "utf8")).toBe(modern);
+
+			// The lenient lookup above skips malformed lines. It must not turn that
+			// omission into absence proof for a passive no-row deletion request.
+			writeFileSync(registryPath, `${modern}not-json\n`);
+			await expect(host.deleteRlmSubagentRuntime("missing-child")).rejects.toMatchObject({
+				name: "RlmSubagentHostDeletionError",
+				phase: "precommit",
+			});
+			expect(readFileSync(registryPath, "utf8")).toBe(`${modern}not-json\n`);
+			writeFileSync(registryPath, modern);
+
+			const legacy = JSON.parse(modern) as Record<string, unknown>;
+			delete legacy.sessionId;
+			const legacyRegistry = `${JSON.stringify(legacy)}\n`;
+			writeFileSync(registryPath, legacyRegistry);
+			await expect(host.deleteRlmSubagentRuntime("missing-child")).rejects.toMatchObject({
+				name: "RlmSubagentHostDeletionError",
+				phase: "precommit",
+			});
+			expect(readFileSync(registryPath, "utf8")).toBe(legacyRegistry);
+			await expect(host.deleteRlmSubagentRuntime(fixture.childId)).rejects.toMatchObject({
+				name: "RlmSubagentHostDeletionError",
+				phase: "precommit",
+			});
+			expect(close).not.toHaveBeenCalled();
+			await expect(
+				internals.recordRlmSubagentDeletion(parent, fixture.childId, undefined, child.runtime.session),
+			).resolves.toBe("tombstoned");
+			const entries = readFileSync(registryPath, "utf8")
+				.trim()
+				.split(/\r?\n/u)
+				.map((line) => JSON.parse(line) as Record<string, unknown>);
+			expect(entries).toHaveLength(2);
+			expect(entries[1]).toMatchObject({
+				childId: fixture.childId,
+				status: "deleted",
+				sessionId: child.runtime.session.sessionId,
+			});
+
+			// An already-deleted legacy row still needs one identity-upgrade append so
+			// retained cleanup retries can later prove the exact tombstoned incarnation.
+			writeFileSync(registryPath, `${JSON.stringify({ ...legacy, status: "deleted" })}\n`);
+			await expect(
+				internals.recordRlmSubagentDeletion(parent, fixture.childId, undefined, child.runtime.session),
+			).resolves.toBe("tombstoned");
+			const deletedEntries = readFileSync(registryPath, "utf8")
+				.trim()
+				.split(/\r?\n/u)
+				.map((line) => JSON.parse(line) as Record<string, unknown>);
+			expect(deletedEntries).toHaveLength(2);
+			expect(deletedEntries[1]).toMatchObject({
+				childId: fixture.childId,
+				status: "deleted",
+				sessionId: child.runtime.session.sessionId,
+			});
+		} finally {
+			rmSync(tempDir, { recursive: true, force: true });
+		}
+	});
+
+	it("rechecks authority after strict registry absence proof", async () => {
+		const tempDir = mkdtempSync(join(tmpdir(), "prime-agent-daemon-absence-authority-"));
+		try {
+			const fixture = makePersistedRlmDaemonFixture(tempDir);
+			const internals = fixture.daemon as unknown as {
+				createRuntime(command: Extract<DaemonCommand, { type: "create" }>): Promise<ActiveSessionState>;
+				createSubagentRuntimeHost(parent: ActiveSessionState): SubagentRuntimeHost;
+				readCompleteRlmSubagentRegistryForDeletion(parent: ActiveSessionState): Promise<unknown>;
+				closeSession: ReturnType<typeof vi.fn>;
+			};
+			const parent = await internals.createRuntime({ type: "create", sessionPath: fixture.parentSessionFile });
+			const before = readFileSync(join(fixture.parentArtifactDir, "rlm-subagents.jsonl"), "utf8");
+			const originalRead = internals.readCompleteRlmSubagentRegistryForDeletion.bind(internals);
+			let beginStrictRead!: () => void;
+			const strictReadStarted = new Promise<void>((resolve) => {
+				beginStrictRead = resolve;
+			});
+			let releaseStrictRead!: () => void;
+			const strictReadGate = new Promise<void>((resolve) => {
+				releaseStrictRead = resolve;
+			});
+			vi.spyOn(internals, "readCompleteRlmSubagentRegistryForDeletion").mockImplementation(async (state) => {
+				beginStrictRead();
+				await strictReadGate;
+				return originalRead(state);
+			});
+			const close = vi.spyOn(internals, "closeSession");
+			let revoked = false;
+			const deletion = internals
+				.createSubagentRuntimeHost(parent)
+				.deleteRlmSubagentRuntime("missing-child", undefined, {
+					childId: "missing-child",
+					sessionDir: join(tempDir, "missing-child"),
+					generation: 1,
+					assertCurrent: () => {
+						if (revoked) throw new Error("host request authority was revoked");
+					},
+				});
+
+			await strictReadStarted;
+			revoked = true;
+			releaseStrictRead();
+			await expect(deletion).rejects.toMatchObject({
+				name: "RlmSubagentHostDeletionError",
+				phase: "precommit",
+			});
+			expect(readFileSync(join(fixture.parentArtifactDir, "rlm-subagents.jsonl"), "utf8")).toBe(before);
+			expect(close).not.toHaveBeenCalled();
+		} finally {
+			rmSync(tempDir, { recursive: true, force: true });
+		}
+	});
+
+	it("rechecks retry authority before appending a daemon deletion tombstone", async () => {
+		const tempDir = mkdtempSync(join(tmpdir(), "prime-agent-daemon-deletion-authority-"));
+		try {
+			const fixture = makePersistedRlmDaemonFixture(tempDir);
+			const internals = fixture.daemon as unknown as {
+				createRuntime(command: Extract<DaemonCommand, { type: "create" }>): Promise<ActiveSessionState>;
+				recordRlmSubagentDeletion(
+					parentState: ActiveSessionState,
+					childId: string,
+					authority?: {
+						childId?: string;
+						sessionDir?: string;
+						sessionFile?: string;
+						sessionId?: string;
+						assertCurrent(): void;
+					},
+				): Promise<"absent" | "tombstoned" | "unknown">;
+			};
+			const parentState = await internals.createRuntime({ type: "create", sessionPath: fixture.parentSessionFile });
+			const registryPath = join(fixture.parentArtifactDir, "rlm-subagents.jsonl");
+			const before = readFileSync(registryPath, "utf8");
+			const revoked = new Error("host request authority was revoked");
+
+			// The complete asynchronous registry read must not become authority to
+			// append after the caller has been revoked.
+			await expect(
+				internals.recordRlmSubagentDeletion(parentState, fixture.childId, {
+					assertCurrent: () => {
+						throw revoked;
+					},
+				}),
+			).rejects.toBe(revoked);
+			expect(readFileSync(registryPath, "utf8")).toBe(before);
+
+			await expect(
+				internals.recordRlmSubagentDeletion(parentState, fixture.childId, {
+					childId: fixture.childId,
+					sessionDir: fixture.childSessionDir,
+					sessionFile: fixture.childSessionFile,
+					sessionId: JSON.parse(before).sessionId as string,
+					assertCurrent: () => {},
+				}),
+			).resolves.toBe("tombstoned");
+			expect(readFileSync(registryPath, "utf8").match(/"childId":"child-1"/g)).toHaveLength(2);
+			expect(readFileSync(registryPath, "utf8").match(/"status":"deleted"/g)).toHaveLength(1);
+			await expect(
+				internals.recordRlmSubagentDeletion(parentState, "unknown", {
+					childId: "unknown",
+					sessionDir: "/tmp/unknown",
+					assertCurrent: () => {},
+				}),
+			).resolves.toBe("unknown");
+		} finally {
+			rmSync(tempDir, { recursive: true, force: true });
+		}
+	});
+
+	it("fences passive deletion by its persisted incarnation and retries only post-tombstone cleanup", async () => {
+		const tempDir = mkdtempSync(join(tmpdir(), "prime-agent-daemon-passive-delete-incarnation-"));
+		try {
+			const fixture = makePersistedRlmDaemonFixture(tempDir);
+			const internals = fixture.daemon as unknown as {
+				createRuntime(command: Extract<DaemonCommand, { type: "create" }>): Promise<ActiveSessionState>;
+				createSubagentRuntimeHost(parent: ActiveSessionState): SubagentRuntimeHost;
+				closeSession(state: ActiveSessionState, reason: "killed", allowPassivation: false): Promise<void>;
+				cancelScheduledJobsForSessionFile(sessionFile: string): void;
+			};
+			const parent = await internals.createRuntime({ type: "create", sessionPath: fixture.parentSessionFile });
+			const registryPath = join(fixture.parentArtifactDir, "rlm-subagents.jsonl");
+			const original = JSON.parse(readFileSync(registryPath, "utf8")) as Record<string, unknown>;
+			const oldSessionId = original.sessionId as string;
+			const replacementSessionId = "replacement-session-id";
+			const replacementEntries = readFileSync(fixture.childSessionFile, "utf8").split(/\r?\n/u);
+			const replacementHeader = JSON.parse(replacementEntries[0]!) as Record<string, unknown>;
+			replacementHeader.id = replacementSessionId;
+			replacementEntries[0] = JSON.stringify(replacementHeader);
+			writeFileSync(fixture.childSessionFile, replacementEntries.join("\n"));
+			writeFileSync(
+				registryPath,
+				`${JSON.stringify(original)}\n${JSON.stringify({
+					...original,
+					sessionId: replacementSessionId,
+					updatedAt: "2026-01-01T00:00:02.000Z",
+				})}\n`,
+			);
+			const host = internals.createSubagentRuntimeHost(parent);
+			const oldAuthority = {
+				childId: fixture.childId,
+				sessionDir: fixture.childSessionDir,
+				sessionFile: fixture.childSessionFile,
+				sessionId: oldSessionId,
+				generation: 1,
+				assertCurrent: () => {},
+			};
+			await expect(host.deleteRlmSubagentRuntime(fixture.childId, undefined, oldAuthority)).rejects.toMatchObject({
+				name: "RlmSubagentHostDeletionError",
+				phase: "precommit",
+			});
+			expect(readFileSync(registryPath, "utf8")).not.toContain('"status":"deleted"');
+
+			let cleanupAttempts = 0;
+			const cleanup = vi.spyOn(internals, "cancelScheduledJobsForSessionFile").mockImplementation(() => {
+				if (++cleanupAttempts === 1) throw new Error("scheduler cleanup failed once");
+			});
+			const currentAuthority = {
+				...oldAuthority,
+				sessionId: replacementSessionId,
+				generation: 2,
+			};
+			const replacement = await internals.createRuntime({
+				type: "create",
+				sessionPath: fixture.childSessionFile,
+			});
+			const close = vi.spyOn(internals, "closeSession");
+			await expect(
+				host.deleteRlmSubagentRuntime(fixture.childId, replacement.runtime.session, currentAuthority),
+			).rejects.toMatchObject({
+				name: "RlmSubagentHostDeletionError",
+				phase: "tombstoned",
+			});
+			expect(close).toHaveBeenCalledOnce();
+			expect(readFileSync(registryPath, "utf8").match(/"status":"deleted"/g)).toHaveLength(1);
+			// The coordinator retains the session object after postcommit failure, but
+			// daemon state is already absent. Retry only the remaining scheduler work.
+			await expect(
+				host.deleteRlmSubagentRuntime(fixture.childId, replacement.runtime.session, currentAuthority),
+			).resolves.toEqual({ deletionDurability: "tombstoned" });
+			expect(close).toHaveBeenCalledTimes(2);
+			expect(cleanup).toHaveBeenCalledTimes(2);
+			expect(readFileSync(registryPath, "utf8").match(/"status":"deleted"/g)).toHaveLength(1);
+		} finally {
+			rmSync(tempDir, { recursive: true, force: true });
+		}
+	});
+
+	it("honors daemon deletion authority on both sides of the append boundary", async () => {
+		const beforeTempDir = mkdtempSync(join(tmpdir(), "prime-agent-daemon-delete-before-append-"));
+		const afterTempDir = mkdtempSync(join(tmpdir(), "prime-agent-daemon-delete-after-append-"));
+		try {
+			const before = makePersistedRlmDaemonFixture(beforeTempDir);
+			const beforeInternals = before.daemon as unknown as {
+				createRuntime(command: Extract<DaemonCommand, { type: "create" }>): Promise<ActiveSessionState>;
+				createSubagentRuntimeHost(parent: ActiveSessionState): SubagentRuntimeHost;
+				sessions: Map<string, ActiveSessionState>;
+			};
+			const beforeParent = await beforeInternals.createRuntime({
+				type: "create",
+				sessionPath: before.parentSessionFile,
+			});
+			const beforeChild = await beforeInternals.createRuntime({
+				type: "create",
+				sessionPath: before.childSessionFile,
+			});
+			const beforeRegistryPath = join(before.parentArtifactDir, "rlm-subagents.jsonl");
+			const beforeRegistry = readFileSync(beforeRegistryPath, "utf8");
+			const revokedBeforeAppend = new Error("host request authority was revoked");
+			let beforeBoundaryChecks = 0;
+			await expect(
+				beforeInternals
+					.createSubagentRuntimeHost(beforeParent)
+					.deleteRlmSubagentRuntime(before.childId, beforeChild.runtime.session, {
+						childId: before.childId,
+						sessionDir: before.childSessionDir,
+						sessionFile: before.childSessionFile,
+						sessionId: beforeChild.runtime.session.sessionId,
+						generation: 1,
+						assertCurrent: () => {
+							if (++beforeBoundaryChecks === 2) throw revokedBeforeAppend;
+						},
+					}),
+			).rejects.toMatchObject({
+				name: "RlmSubagentHostDeletionError",
+				phase: "precommit",
+				cause: revokedBeforeAppend,
+			});
+			expect(readFileSync(beforeRegistryPath, "utf8")).toBe(beforeRegistry);
+			expect(beforeInternals.sessions.get(beforeChild.activeSessionId)).toBe(beforeChild);
+
+			const after = makePersistedRlmDaemonFixture(afterTempDir);
+			const afterInternals = after.daemon as unknown as {
+				createRuntime(command: Extract<DaemonCommand, { type: "create" }>): Promise<ActiveSessionState>;
+				createSubagentRuntimeHost(parent: ActiveSessionState): SubagentRuntimeHost;
+				appendRlmSubagentRegistryEntry(parent: ActiveSessionState, entry: { status: string }): boolean;
+				sessions: Map<string, ActiveSessionState>;
+			};
+			const afterParent = await afterInternals.createRuntime({
+				type: "create",
+				sessionPath: after.parentSessionFile,
+			});
+			const afterChild = await afterInternals.createRuntime({ type: "create", sessionPath: after.childSessionFile });
+			const afterAbort = new AbortController();
+			const appendEntry = afterInternals.appendRlmSubagentRegistryEntry;
+			vi.spyOn(afterInternals, "appendRlmSubagentRegistryEntry").mockImplementation((parentState, entry) => {
+				const result = appendEntry.call(afterInternals, parentState, entry);
+				afterAbort.abort();
+				return result;
+			});
+			await expect(
+				afterInternals
+					.createSubagentRuntimeHost(afterParent)
+					.deleteRlmSubagentRuntime(after.childId, afterChild.runtime.session, {
+						childId: after.childId,
+						sessionDir: after.childSessionDir,
+						sessionFile: after.childSessionFile,
+						sessionId: afterChild.runtime.session.sessionId,
+						generation: 1,
+						assertCurrent: () => {
+							if (afterAbort.signal.aborted) throw new Error("host request authority was revoked");
+						},
+					}),
+			).resolves.toEqual({ deletionDurability: "tombstoned" });
+			expect(readFileSync(join(after.parentArtifactDir, "rlm-subagents.jsonl"), "utf8")).toContain(
+				'"status":"deleted"',
+			);
+			await vi.waitFor(() => expect(afterInternals.sessions.has(afterChild.activeSessionId)).toBe(false));
+		} finally {
+			rmSync(beforeTempDir, { recursive: true, force: true });
+			rmSync(afterTempDir, { recursive: true, force: true });
+		}
 	});
 
 	it("persists a real child completion for passive discovery, roster, and listing", async () => {
@@ -1029,7 +1914,7 @@ describe("daemon mode helpers", () => {
 		}
 	});
 
-	it("closes the exact parent-scoped daemon runtime when a retained subagent is deleted", async () => {
+	it("rejects stale or missing daemon runtime objects without destructive authority", async () => {
 		const daemon = new AgentDaemon("/tmp/prime-agent-test.sock", {
 			defaultSessionConfig: { agentDir: "/tmp/prime-agent-test-agent", cwd: "/tmp" },
 			createRuntime: async () => {
@@ -1039,9 +1924,7 @@ describe("daemon mode helpers", () => {
 		const parentState = makeState("parent");
 		parentState.runtime = {
 			...parentState.runtime,
-			session: {
-				sessionManager: { getSessionArtifactDir: () => undefined },
-			},
+			session: { sessionManager: { getSessionArtifactDir: () => undefined } },
 		} as ActiveSessionState["runtime"];
 		const childState = makeState("child", parentState.activeSessionId);
 		const foreignChildState = makeState("foreign-child", "other-parent");
@@ -1065,31 +1948,32 @@ describe("daemon mode helpers", () => {
 		const internals = daemon as unknown as {
 			sessions: Map<string, ActiveSessionState>;
 			closeSession: typeof closeSession;
-			createSubagentRuntimeHost(parent: ActiveSessionState): {
-				deleteRlmSubagentRuntime(childId: string, session: ActiveSessionState["runtime"]["session"]): Promise<void>;
-			};
+			createSubagentRuntimeHost(parent: ActiveSessionState): SubagentRuntimeHost;
 		};
 		internals.sessions.set(childState.activeSessionId, childState);
 		internals.sessions.set(foreignChildState.activeSessionId, foreignChildState);
 		internals.closeSession = closeSession;
-
+		const host = internals.createSubagentRuntimeHost(parentState);
 		const staleParentReference = {
 			disposeAsync: vi.fn(async () => {}),
 		} as unknown as ActiveSessionState["runtime"]["session"];
-		const host = internals.createSubagentRuntimeHost(parentState);
-		await host.deleteRlmSubagentRuntime("child-1", staleParentReference);
 
-		expect(closeSession).toHaveBeenCalledOnce();
-		expect(closeSession).toHaveBeenCalledWith(childState, "killed", false);
-		expect(closeSession).not.toHaveBeenCalledWith(foreignChildState, expect.anything());
+		await expect(host.deleteRlmSubagentRuntime("child-1", staleParentReference)).rejects.toMatchObject({
+			name: "RlmSubagentHostDeletionError",
+			phase: "precommit",
+		});
+		expect(closeSession).not.toHaveBeenCalled();
 		expect(childSession.disposeAsync).not.toHaveBeenCalled();
-		expect(staleParentReference.disposeAsync).toHaveBeenCalledOnce();
+		expect(staleParentReference.disposeAsync).not.toHaveBeenCalled();
 
 		const missingSession = {
 			disposeAsync: vi.fn(async () => {}),
 		} as unknown as ActiveSessionState["runtime"]["session"];
-		await host.deleteRlmSubagentRuntime("missing-child", missingSession);
-		expect(missingSession.disposeAsync).toHaveBeenCalledOnce();
+		await expect(host.deleteRlmSubagentRuntime("missing-child", missingSession)).rejects.toMatchObject({
+			name: "RlmSubagentHostDeletionError",
+			phase: "precommit",
+		});
+		expect(missingSession.disposeAsync).not.toHaveBeenCalled();
 	});
 
 	it("cancels child jobs when deletion joins an in-flight passivation close", async () => {
@@ -1204,6 +2088,7 @@ describe("daemon mode helpers", () => {
 			},
 			worker: { authenticationToken: "worker-token" },
 		});
+		useResidentCatalog(daemon);
 		const parentState = makeState("parent");
 		const childState = makeState("child", parentState.activeSessionId);
 		const sessionPrompt = vi.fn(async () => {});
@@ -1243,17 +2128,17 @@ describe("daemon mode helpers", () => {
 		expect(listed.agents).not.toContainEqual(
 			expect.objectContaining({ activeSessionId: childState.activeSessionId }),
 		);
-		expect(() => internals.getBoundSessionState(childState.activeSessionId)).toThrow("is closing");
+		expect(() => internals.getBoundSessionState(childState.activeSessionId)).toThrow("unavailable");
 		await expect(
 			controller.sendAgentMessage({ target: childState.activeSessionId, message: "continue" }),
-		).rejects.toThrow("is closing");
+		).rejects.toThrow("unavailable");
 		const client = makeClient("client-1", childState.activeSessionId);
 		for (const command of [
 			{ id: "prompt", type: "prompt", activeSessionId: childState.activeSessionId, message: "continue" },
 			{ id: "steer", type: "steer", activeSessionId: childState.activeSessionId, message: "continue" },
 			{ id: "follow-up", type: "follow_up", activeSessionId: childState.activeSessionId, message: "continue" },
 		] as const) {
-			await expect(internals.handleCommand(client, command)).rejects.toThrow("is closing");
+			await expect(internals.handleCommand(client, command)).rejects.toThrow("unavailable");
 		}
 
 		internals.closingSessions.delete(childState.activeSessionId);
@@ -1270,7 +2155,7 @@ describe("daemon mode helpers", () => {
 		expect(sessionPrompt).not.toHaveBeenCalled();
 	});
 
-	it("removes a closing daemon session even when runtime disposal fails", async () => {
+	it("retains a closing daemon session when runtime disposal fails", async () => {
 		const daemon = new AgentDaemon("/tmp/prime-agent-test.sock", {
 			defaultSessionConfig: { agentDir: "/tmp/prime-agent-test-agent", cwd: "/tmp" },
 			createRuntime: async () => {
@@ -1285,6 +2170,7 @@ describe("daemon mode helpers", () => {
 			...state.runtime,
 			dispose,
 			session: {
+				beginClosing: vi.fn(),
 				sessionId: "session-child",
 				sessionFile: undefined,
 				abort: vi.fn(() => new Promise<void>(() => {})),
@@ -1314,13 +2200,17 @@ describe("daemon mode helpers", () => {
 		await expect(internals.closeSession(state, "killed", false)).rejects.toThrow("dispose failed");
 
 		expect(dispose).toHaveBeenCalledOnce();
-		expect(internals.sessions.has(state.activeSessionId)).toBe(false);
+		expect(internals.sessions.get(state.activeSessionId)).toBe(state);
 		expect(internals.closingSessions.has(state.activeSessionId)).toBe(false);
 	});
 
 	it("lists and routes agent messages to peers hosted by another worker", async () => {
 		const daemon = new AgentDaemon("/tmp/prime-agent-worker-test.sock", {
-			defaultSessionConfig: { agentDir: "/tmp/prime-agent-test-agent", cwd: "/tmp" },
+			defaultSessionConfig: {
+				agentDir: "/tmp/prime-agent-test-agent",
+				cwd: "/tmp",
+				sessionDir: emptySavedSessionsDir,
+			},
 			createRuntime: async () => {
 				throw new Error("unexpected runtime creation");
 			},
@@ -1333,6 +2223,9 @@ describe("daemon mode helpers", () => {
 			session: {
 				sessionId: "session-source",
 				sessionName: "Source",
+				sessionFile: "/tmp/source.jsonl",
+				rlmDepth: 0,
+				sessionManager: { getSessionArtifactDir: () => undefined },
 				isStreaming: false,
 				sessionActions: { queuedCount: 0, steering: [], followUps: [] },
 			},
@@ -1371,6 +2264,9 @@ describe("daemon mode helpers", () => {
 			cwd: "/tmp/remote",
 			isStreaming: false,
 			sessionActions: { queuedCount: 0, steering: [], followUps: [] },
+			rlmDepth: 1,
+			parentSessionId: "session-source",
+			parentSessionPath: "/tmp/source.jsonl",
 		});
 		internals.sendRemoteAgentSessionMessage = sendRemoteAgentSessionMessage;
 
@@ -1390,7 +2286,11 @@ describe("daemon mode helpers", () => {
 
 	it("routes nonresident agent-message targets through the supervisor wake path", async () => {
 		const daemon = new AgentDaemon("/tmp/prime-agent-worker-test.sock", {
-			defaultSessionConfig: { agentDir: "/tmp/prime-agent-test-agent", cwd: "/tmp" },
+			defaultSessionConfig: {
+				agentDir: "/tmp/prime-agent-test-agent",
+				cwd: "/tmp",
+				sessionDir: emptySavedSessionsDir,
+			},
 			createRuntime: async () => {
 				throw new Error("unexpected runtime creation");
 			},
@@ -1692,7 +2592,11 @@ describe("daemon mode helpers", () => {
 
 	it("reports queued status when a direct accept races into the queue", async () => {
 		const daemon = new AgentDaemon("/tmp/prime-agent-test.sock", {
-			defaultSessionConfig: { agentDir: "/tmp/prime-agent-test-agent", cwd: "/tmp" },
+			defaultSessionConfig: {
+				agentDir: "/tmp/prime-agent-test-agent",
+				cwd: "/tmp",
+				sessionDir: emptySavedSessionsDir,
+			},
 			createRuntime: async () => {
 				throw new Error("unexpected runtime creation");
 			},
@@ -1833,6 +2737,7 @@ describe("daemon mode helpers", () => {
 		internals.sessions.set(fromState.activeSessionId, fromState);
 		internals.sessions.set(targetA.activeSessionId, targetA);
 		internals.sessions.set(targetB.activeSessionId, targetB);
+		installDeterministicAgentFamilyCatalog(internals, [fromState, targetA, targetB]);
 
 		for (let i = 0; i < 3; i++) {
 			await expect(
@@ -2057,6 +2962,7 @@ describe("daemon mode helpers", () => {
 		};
 		internals.sessions.set(fromState.activeSessionId, fromState);
 		internals.sessions.set(targetState.activeSessionId, targetState);
+		installDeterministicAgentFamilyCatalog(internals, [fromState, targetState]);
 
 		for (let i = 0; i < 3; i++) {
 			await expect(
@@ -2124,6 +3030,7 @@ describe("daemon mode helpers", () => {
 		};
 		internals.sessions.set(fromState.activeSessionId, fromState);
 		internals.sessions.set(targetState.activeSessionId, targetState);
+		installDeterministicAgentFamilyCatalog(internals, [fromState, targetState]);
 
 		const first = internals.sendAgentSessionMessage({
 			targetSelector: targetState.activeSessionId,
@@ -2201,18 +3108,22 @@ describe("daemon mode helpers", () => {
 			return fromState;
 		});
 
+		installDeterministicAgentFamilyCatalog(internals, [...senders, targetState]);
+		const sends: Promise<unknown>[] = [];
 		const errors: unknown[] = [];
 		for (const [i, fromState] of senders.entries()) {
-			void internals
-				.sendAgentSessionMessage({
-					targetSelector: targetState.activeSessionId,
-					message: `message ${i}`,
-					fromState,
-					origin: "agent",
-				})
-				.catch((error) => {
-					errors.push(error);
-				});
+			sends.push(
+				internals
+					.sendAgentSessionMessage({
+						targetSelector: targetState.activeSessionId,
+						message: `message ${i}`,
+						fromState,
+						origin: "agent",
+					})
+					.catch((error) => {
+						errors.push(error);
+					}),
+			);
 		}
 		for (let attempt = 0; attempt < 200 && queueAgentMessagePrompt.mock.calls.length < 12; attempt++) {
 			await Promise.resolve();
@@ -2220,6 +3131,7 @@ describe("daemon mode helpers", () => {
 
 		// With reservations held past queue time, 12 concurrent senders would
 		// count as 24 against the 20-slot cap and the tail would reject.
+		await Promise.all(sends);
 		expect(errors).toEqual([]);
 		expect(queueAgentMessagePrompt).toHaveBeenCalledTimes(12);
 	});
@@ -2264,6 +3176,7 @@ describe("daemon mode helpers", () => {
 		};
 		internals.sessions.set(fromState.activeSessionId, fromState);
 		internals.sessions.set(targetState.activeSessionId, targetState);
+		installDeterministicAgentFamilyCatalog(internals, [fromState, targetState]);
 
 		await expect(
 			internals.sendAgentSessionMessage({
@@ -2287,6 +3200,7 @@ describe("daemon mode helpers", () => {
 				throw new Error("unexpected runtime creation");
 			},
 		});
+		useResidentCatalog(daemon);
 		const makeBusyState = (name: string) => {
 			const state = makeState(name);
 			state.runtime = {
@@ -2339,7 +3253,11 @@ describe("daemon mode helpers", () => {
 
 	it("counts accepted in-flight agent messages against the target queue cap", async () => {
 		const daemon = new AgentDaemon("/tmp/prime-agent-test.sock", {
-			defaultSessionConfig: { agentDir: "/tmp/prime-agent-test-agent", cwd: "/tmp" },
+			defaultSessionConfig: {
+				agentDir: "/tmp/prime-agent-test-agent",
+				cwd: "/tmp",
+				sessionDir: emptySavedSessionsDir,
+			},
 			createRuntime: async () => {
 				throw new Error("unexpected runtime creation");
 			},
@@ -2419,7 +3337,11 @@ describe("daemon mode helpers", () => {
 
 	it("reports non-streaming busy sessions as active in agent-observe summaries", async () => {
 		const daemon = new AgentDaemon("/tmp/prime-agent-test.sock", {
-			defaultSessionConfig: { agentDir: "/tmp/prime-agent-test-agent", cwd: "/tmp" },
+			defaultSessionConfig: {
+				agentDir: "/tmp/prime-agent-test-agent",
+				cwd: "/tmp",
+				sessionDir: emptySavedSessionsDir,
+			},
 			createRuntime: async () => {
 				throw new Error("unexpected runtime creation");
 			},
@@ -2633,6 +3555,7 @@ describe("daemon mode helpers", () => {
 				throw new Error("unexpected runtime creation");
 			},
 		});
+		useResidentCatalog(daemon);
 		const states = [
 			makeState("root"),
 			makeState("child", "root"),
@@ -2714,11 +3637,170 @@ describe("daemon mode helpers", () => {
 		);
 	});
 
+	it("authorizes depth-two passive siblings only from the persisted daemon topology", async () => {
+		const tempDir = mkdtempSync(join(tmpdir(), "prime-agent-daemon-deep-passive-acl-"));
+		try {
+			const fixture = makePersistedRlmDaemonFixture(tempDir);
+			const secondGrandchildDir = join(fixture.childSessionDir, "sibling-grandchild");
+			const secondGrandchild = SessionManager.create(tempDir, secondGrandchildDir);
+			secondGrandchild.newSession({ parentSession: fixture.childSessionFile, rlmDepth: 2 });
+			secondGrandchild.flushNow();
+			const secondGrandchildFile = secondGrandchild.getSessionFile();
+			if (!secondGrandchildFile) throw new Error("Missing sibling grandchild session");
+			const childRegistry = join(fixture.childArtifactDir, "rlm-subagents.jsonl");
+			writeFileSync(
+				childRegistry,
+				`${readFileSync(childRegistry, "utf8")}${JSON.stringify({
+					type: "rlm_subagent",
+					childId: "sibling-grandchild",
+					sessionId: secondGrandchild.getSessionId(),
+					sessionName: "sibling-grandchild",
+					sessionDir: secondGrandchildDir,
+					sessionFile: secondGrandchildFile,
+					parentSessionId: fixture.childSessionId,
+					parentSessionFile: fixture.childSessionFile,
+					rlmDepth: 2,
+					status: "completed",
+					createdAt: 2,
+					updatedAt: "2026-01-01T00:00:02.000Z",
+				})}\n`,
+			);
+			const internals = fixture.daemon as unknown as {
+				createRuntime(command: Extract<DaemonCommand, { type: "create" }>): Promise<ActiveSessionState>;
+				agentFamilyCatalogEntries(): Promise<
+					readonly import("../src/core/agent-messages.js").AgentFamilyCatalogEntry[]
+				>;
+			};
+			await internals.createRuntime({ type: "create", sessionPath: fixture.parentSessionFile });
+			const catalog = await internals.agentFamilyCatalogEntries();
+			const first = catalog.find((entry) => entry.id === fixture.grandchildSessionId);
+			const second = catalog.find((entry) => entry.id === secondGrandchild.getSessionId());
+			expect(first).toBeDefined();
+			expect(second).toBeDefined();
+			expect(catalog).toContainEqual(expect.objectContaining({ id: fixture.childSessionId, depth: 1 }));
+			expect(assertAgentFamilyReach(first!, second!, catalog)).toBe("sibling");
+
+			// A depth-two pair claiming the root cannot manufacture the missing depth-one edge.
+			expect(() =>
+				assertAgentFamilyReach(
+					{ ...first!, parentSessionId: fixture.parentSessionId, parentSessionPath: fixture.parentSessionFile },
+					{ ...second!, parentSessionId: fixture.parentSessionId, parentSessionPath: fixture.parentSessionFile },
+					catalog,
+				),
+			).toThrow(AGENT_FAMILY_REACH_ERROR);
+		} finally {
+			rmSync(tempDir, { recursive: true, force: true });
+		}
+	});
+
+	it("observes residents from the captured family catalog rather than live endpoint fields", async () => {
+		const daemon = new AgentDaemon("/tmp/prime-agent-observe-captured-family.sock", {
+			defaultSessionConfig: { agentDir: "/tmp", cwd: "/tmp" },
+			createRuntime: vi.fn(),
+		});
+		const source = makeState("source");
+		const target = makeState("target");
+		for (const state of [source, target]) {
+			state.runtime = {
+				...state.runtime,
+				metadata: { kind: "top-level", createdAt: 1 },
+				diagnostics: [],
+				session: {
+					...state.runtime.session,
+					messages: [],
+					hasRunningRlmChildren: vi.fn(() => false),
+					sessionManager: {
+						getHeader: vi.fn(() => ({})),
+						getCwd: vi.fn(() => "/tmp"),
+						getSessionArtifactDir: vi.fn(() => undefined),
+					},
+					getSessionActionSnapshot: vi.fn(() => ({ queuedCount: 0, steering: [], followUps: [] })),
+					state: { streamingMessage: undefined, pendingToolCalls: new Map() },
+					sessionId: `session-${state.activeSessionId}`,
+					sessionFile: `/tmp/${state.activeSessionId}.jsonl`,
+					rlmDepth: 0,
+				},
+			} as never;
+		}
+		const internals = daemon as unknown as {
+			sessions: Map<string, ActiveSessionState>;
+			agentFamilyCatalogEntries(): Promise<
+				readonly import("../src/core/agent-messages.js").AgentFamilyCatalogEntry[]
+			>;
+			createAgentObserveController(getCurrentState: () => ActiveSessionState): AgentObserveController;
+		};
+		internals.sessions.set(source.activeSessionId, source);
+		internals.sessions.set(target.activeSessionId, target);
+		Object.assign(internals, {
+			agentFamilyCatalogEntries: vi.fn(async () =>
+				Object.freeze([
+					{ id: "left-parent", depth: 0, status: "inactive", sessionPath: "/tmp/left.jsonl" },
+					{ id: "right-parent", depth: 0, status: "inactive", sessionPath: "/tmp/right.jsonl" },
+					{ id: "session-source", depth: 1, status: "running", parentSessionId: "left-parent" },
+					{ id: "session-target", depth: 1, status: "running", parentSessionId: "right-parent" },
+				]),
+			),
+		});
+
+		// The live root summaries would otherwise be sibling roots. Their conflicting
+		// topology cannot override the captured snapshot's unrelated parent edges.
+		const observed = await internals.createAgentObserveController(() => source).listAgents();
+		expect(observed.agents.map((agent) => agent.activeSessionId)).toEqual(["source"]);
+	});
+
+	it("fails closed for every agent ACL surface when the captured catalog duplicates a stable session ID", async () => {
+		const daemon = new AgentDaemon("/tmp/prime-agent-duplicate-captured-family.sock", {
+			defaultSessionConfig: { agentDir: "/tmp", cwd: "/tmp" },
+			createRuntime: vi.fn(),
+		});
+		const parent = makeAgentFamilyState("parent", "parent");
+		const source = makeAgentFamilyState("source", "source", parent.state);
+		const target = makeAgentFamilyState("target", "target", parent.state);
+		const internals = daemon as unknown as {
+			sessions: Map<string, ActiveSessionState>;
+			agentFamilyCatalogEntries(): Promise<
+				readonly import("../src/core/agent-messages.js").AgentFamilyCatalogEntry[]
+			>;
+			createAgentMessageController(getCurrentState: () => ActiveSessionState): AgentSessionMessageController;
+			createAgentObserveController(getCurrentState: () => ActiveSessionState): AgentObserveController;
+		};
+		for (const fixture of [parent, source, target])
+			internals.sessions.set(fixture.state.activeSessionId, fixture.state);
+		const sourceId = source.state.runtime.session.sessionId;
+		const parentId = parent.state.runtime.session.sessionId;
+		const targetId = target.state.runtime.session.sessionId;
+		const entries = [
+			{ id: parentId, depth: 0, status: "running" as const },
+			{ id: sourceId, depth: 1, status: "running" as const, parentSessionId: parentId },
+			{ id: sourceId, depth: 1, status: "running" as const, parentSessionId: "forged-parent" },
+			{ id: targetId, depth: 1, status: "running" as const, parentSessionId: parentId },
+		];
+
+		// The current observer must be resolved from the immutable catalog before
+		// self inclusion. Either duplicate ordering is ambiguous and must fail closed.
+		for (const catalog of [entries, [...entries.slice(0, 1), entries[2]!, entries[1]!, entries[3]!]]) {
+			internals.agentFamilyCatalogEntries = vi.fn(async () => Object.freeze(catalog));
+			const observe = internals.createAgentObserveController(() => source.state);
+			await expect(observe.listAgents()).rejects.toThrow(AGENT_FAMILY_REACH_ERROR);
+			await expect(observe.getAgent(target.state.activeSessionId)).rejects.toThrow(AGENT_FAMILY_REACH_ERROR);
+			await expect(observe.recentMessages({ target: target.state.activeSessionId })).rejects.toThrow(
+				AGENT_FAMILY_REACH_ERROR,
+			);
+			await expect(
+				internals
+					.createAgentMessageController(() => source.state)
+					.sendAgentMessage({ target: target.state.activeSessionId, message: "must not deliver" }),
+			).rejects.toThrow(AGENT_FAMILY_REACH_ERROR);
+		}
+		expect(target.acceptAgentMessagePrompt).not.toHaveBeenCalled();
+	});
+
 	it("resolves a duplicate session name to the only family-reachable agent", async () => {
 		const daemon = new AgentDaemon("/tmp/prime-agent-family-name-resolution.sock", {
 			defaultSessionConfig: { agentDir: "/tmp", cwd: "/tmp" },
 			createRuntime: vi.fn(),
 		});
+		useResidentCatalog(daemon);
 		const observer = makeAgentFamilyState("observer", "observer");
 		const familyHelper = makeAgentFamilyState("family-helper", "helper", observer.state);
 		const otherRoot = makeAgentFamilyState("other-root", "other-root");
@@ -2752,7 +3834,11 @@ describe("daemon mode helpers", () => {
 
 	it("keeps a session ID ambiguous when a reachable agent uses it as its name", async () => {
 		const daemon = new AgentDaemon("/tmp/prime-agent-family-id-ambiguity.sock", {
-			defaultSessionConfig: { agentDir: "/tmp", cwd: "/tmp" },
+			defaultSessionConfig: {
+				agentDir: "/tmp",
+				cwd: "/tmp",
+				sessionDir: emptySavedSessionsDir,
+			},
 			createRuntime: vi.fn(),
 		});
 		const parent = makeAgentFamilyState("parent", "parent");
@@ -2784,7 +3870,11 @@ describe("daemon mode helpers", () => {
 
 	it("keeps a duplicate session name ambiguous when two family agents are reachable", async () => {
 		const daemon = new AgentDaemon("/tmp/prime-agent-family-name-ambiguity.sock", {
-			defaultSessionConfig: { agentDir: "/tmp", cwd: "/tmp" },
+			defaultSessionConfig: {
+				agentDir: "/tmp",
+				cwd: "/tmp",
+				sessionDir: emptySavedSessionsDir,
+			},
 			createRuntime: vi.fn(),
 		});
 		const parent = makeAgentFamilyState("parent", "helper");
@@ -2858,6 +3948,7 @@ describe("daemon mode helpers", () => {
 		};
 		internals.sessions.set(fromState.activeSessionId, fromState);
 		internals.sessions.set(targetState.activeSessionId, targetState);
+		installDeterministicAgentFamilyCatalog(internals, [fromState, targetState]);
 
 		const first = internals.sendAgentSessionMessage({
 			targetSelector: targetState.activeSessionId,
@@ -2871,15 +3962,17 @@ describe("daemon mode helpers", () => {
 			fromState,
 			origin: "agent",
 		});
-		await Promise.resolve();
-		await Promise.resolve();
+		for (let attempt = 0; attempt < 200 && prompt.mock.calls.length === 0; attempt++) {
+			await Promise.resolve();
+		}
 
 		expect(prompt).toHaveBeenCalledTimes(1);
 
 		promptResolves[0]?.();
 		await expect(first).resolves.toMatchObject({ message: "first" });
-		await Promise.resolve();
-		await Promise.resolve();
+		for (let attempt = 0; attempt < 200 && prompt.mock.calls.length < 2; attempt++) {
+			await Promise.resolve();
+		}
 
 		expect(prompt).toHaveBeenCalledTimes(2);
 		expect(followUp).not.toHaveBeenCalled();
@@ -2889,7 +3982,11 @@ describe("daemon mode helpers", () => {
 
 	it("queues agent messages behind an idle target with a pending retry", async () => {
 		const daemon = new AgentDaemon("/tmp/prime-agent-test.sock", {
-			defaultSessionConfig: { agentDir: "/tmp/prime-agent-test-agent", cwd: "/tmp" },
+			defaultSessionConfig: {
+				agentDir: "/tmp/prime-agent-test-agent",
+				cwd: "/tmp",
+				sessionDir: emptySavedSessionsDir,
+			},
 			createRuntime: async () => {
 				throw new Error("unexpected runtime creation");
 			},
@@ -2946,7 +4043,11 @@ describe("daemon mode helpers", () => {
 
 	it("queues agent messages behind existing pending work on an idle target", async () => {
 		const daemon = new AgentDaemon("/tmp/prime-agent-test.sock", {
-			defaultSessionConfig: { agentDir: "/tmp/prime-agent-test-agent", cwd: "/tmp" },
+			defaultSessionConfig: {
+				agentDir: "/tmp/prime-agent-test-agent",
+				cwd: "/tmp",
+				sessionDir: emptySavedSessionsDir,
+			},
 			createRuntime: async () => {
 				throw new Error("unexpected runtime creation");
 			},
@@ -3002,7 +4103,11 @@ describe("daemon mode helpers", () => {
 
 	it("queues agent messages while the target is compacting", async () => {
 		const daemon = new AgentDaemon("/tmp/prime-agent-test.sock", {
-			defaultSessionConfig: { agentDir: "/tmp/prime-agent-test-agent", cwd: "/tmp" },
+			defaultSessionConfig: {
+				agentDir: "/tmp/prime-agent-test-agent",
+				cwd: "/tmp",
+				sessionDir: emptySavedSessionsDir,
+			},
 			createRuntime: async () => {
 				throw new Error("unexpected runtime creation");
 			},
@@ -3056,7 +4161,11 @@ describe("daemon mode helpers", () => {
 
 	it("queues agent messages while target bash is running", async () => {
 		const daemon = new AgentDaemon("/tmp/prime-agent-test.sock", {
-			defaultSessionConfig: { agentDir: "/tmp/prime-agent-test-agent", cwd: "/tmp" },
+			defaultSessionConfig: {
+				agentDir: "/tmp/prime-agent-test-agent",
+				cwd: "/tmp",
+				sessionDir: emptySavedSessionsDir,
+			},
 			createRuntime: async () => {
 				throw new Error("unexpected runtime creation");
 			},
@@ -3110,7 +4219,11 @@ describe("daemon mode helpers", () => {
 
 	it("acknowledges queued agent messages after queue insertion", async () => {
 		const daemon = new AgentDaemon("/tmp/prime-agent-test.sock", {
-			defaultSessionConfig: { agentDir: "/tmp/prime-agent-test-agent", cwd: "/tmp" },
+			defaultSessionConfig: {
+				agentDir: "/tmp/prime-agent-test-agent",
+				cwd: "/tmp",
+				sessionDir: emptySavedSessionsDir,
+			},
 			createRuntime: async () => {
 				throw new Error("unexpected runtime creation");
 			},
@@ -3213,6 +4326,7 @@ describe("daemon mode helpers", () => {
 		};
 		internals.sessions.set(fromState.activeSessionId, fromState);
 		internals.sessions.set(targetState.activeSessionId, targetState);
+		installDeterministicAgentFamilyCatalog(internals, [fromState, targetState]);
 
 		const first = internals.sendAgentSessionMessage({
 			targetSelector: targetState.activeSessionId,
@@ -3226,15 +4340,17 @@ describe("daemon mode helpers", () => {
 			fromState,
 			origin: "agent",
 		});
-		await Promise.resolve();
-		await Promise.resolve();
+		for (let attempt = 0; attempt < 200 && prompt.mock.calls.length === 0; attempt++) {
+			await Promise.resolve();
+		}
 
 		expect(prompt).toHaveBeenCalledTimes(1);
 		(targetState.runtime.session as { isStreaming: boolean }).isStreaming = true;
 		promptResolves[0]?.();
 		await expect(first).resolves.toMatchObject({ message: "first" });
-		await Promise.resolve();
-		await Promise.resolve();
+		for (let attempt = 0; attempt < 200 && queueAgentMessagePrompt.mock.calls.length === 0; attempt++) {
+			await Promise.resolve();
+		}
 
 		expect(prompt).toHaveBeenCalledTimes(1);
 		expect(queueAgentMessagePrompt).toHaveBeenCalledOnce();
@@ -3245,7 +4361,11 @@ describe("daemon mode helpers", () => {
 
 	it("rejects agent messages when queued delivery is coalesced", async () => {
 		const daemon = new AgentDaemon("/tmp/prime-agent-test.sock", {
-			defaultSessionConfig: { agentDir: "/tmp/prime-agent-test-agent", cwd: "/tmp" },
+			defaultSessionConfig: {
+				agentDir: "/tmp/prime-agent-test-agent",
+				cwd: "/tmp",
+				sessionDir: emptySavedSessionsDir,
+			},
 			createRuntime: async () => {
 				throw new Error("unexpected runtime creation");
 			},
@@ -3293,7 +4413,11 @@ describe("daemon mode helpers", () => {
 
 	it("rejects agent messages when direct delivery preflight fails", async () => {
 		const daemon = new AgentDaemon("/tmp/prime-agent-test.sock", {
-			defaultSessionConfig: { agentDir: "/tmp/prime-agent-test-agent", cwd: "/tmp" },
+			defaultSessionConfig: {
+				agentDir: "/tmp/prime-agent-test-agent",
+				cwd: "/tmp",
+				sessionDir: emptySavedSessionsDir,
+			},
 			createRuntime: async () => {
 				throw new Error("unexpected runtime creation");
 			},
@@ -3667,6 +4791,7 @@ describe("daemon mode helpers", () => {
 		};
 		internals.sessions.set(fromState.activeSessionId, fromState);
 		internals.sessions.set(targetState.activeSessionId, targetState);
+		installDeterministicAgentFamilyCatalog(internals, [fromState, targetState]);
 
 		const first = internals.sendAgentSessionMessage({
 			targetSelector: targetState.activeSessionId,
@@ -3680,8 +4805,9 @@ describe("daemon mode helpers", () => {
 			fromState,
 			origin: "agent",
 		});
-		await Promise.resolve();
-		await Promise.resolve();
+		for (let attempt = 0; attempt < 200 && acceptAgentMessagePrompt.mock.calls.length === 0; attempt++) {
+			await Promise.resolve();
+		}
 		(targetState.runtime.session as { unfinishedActionCount: number }).unfinishedActionCount = 20;
 
 		resolveFirstPrompt();
@@ -3943,6 +5069,7 @@ describe("daemon mode helpers", () => {
 			cwd: "/tmp",
 			metadata: { kind: "subagent", createdAt: 1 },
 			session: {
+				beginClosing: vi.fn(),
 				sessionId: "session-target",
 				sessionName: "Target",
 				isStreaming: false,
@@ -4024,6 +5151,7 @@ describe("daemon mode helpers", () => {
 			}): Promise<unknown>;
 		};
 		internals.sessions.set(state.activeSessionId, state);
+		installDeterministicAgentFamilyCatalog(internals, [state]);
 
 		await expect(
 			internals.sendAgentSessionMessage({
@@ -4540,6 +5668,7 @@ describe("daemon mode helpers", () => {
 				...state.runtime,
 				dispose: vi.fn(async () => {}),
 				session: {
+					beginClosing: vi.fn(),
 					sessionId: "session-active",
 					sessionFile: undefined,
 					isBashRunning: false,
@@ -4651,7 +5780,10 @@ describe("daemon mode helpers", () => {
 			messages: [],
 		} as unknown as DaemonOutbound);
 		client.catchupActiveSessionIds = new Set([otherState.activeSessionId]);
-		internals.sessions.delete(state.activeSessionId);
+		(internals as unknown as { closingSessions: Map<string, unknown> }).closingSessions.set(
+			state.activeSessionId,
+			{},
+		);
 		resolveAttach({
 			activeSessionId: state.activeSessionId,
 			snapshot: { summary: {}, state: {}, messages: [] },
@@ -4838,6 +5970,7 @@ describe("daemon mode helpers", () => {
 					sessionName: "heartbeat-child",
 					sessionDir: childSessionDir,
 					sessionFile: childSessionFile,
+					sessionId: childManager.getSessionId(),
 					parentSessionId: parentManager.getSessionId(),
 					parentSessionFile,
 					rlmDepth: 1,
@@ -5393,6 +6526,7 @@ describe("daemon mode helpers", () => {
 					sessionName: "cycle-to-root",
 					sessionDir: join(tempDir, "sessions"),
 					sessionFile: fixture.parentSessionFile,
+					sessionId: fixture.parentSessionId,
 					parentSessionId: childInfo.id,
 					parentSessionFile: fixture.childSessionFile,
 					status: "completed",
@@ -5621,6 +6755,7 @@ describe("daemon mode helpers", () => {
 					sessionName: "spawn-worker",
 					sessionDir: siblingSessionDir,
 					sessionFile: siblingSessionFile,
+					sessionId: siblingManager.getSessionId(),
 					parentSessionId: fixture.parentSessionId,
 					parentSessionFile: fixture.parentSessionFile,
 					status: "completed",
@@ -5745,13 +6880,15 @@ describe("daemon mode helpers", () => {
 				sessionPath: fixture.parentSessionFile,
 			});
 
-			await internals
-				.createAgentMessageController(() => parentState)
-				.sendAgentMessage({ target: "renamed-worker", message: "report progress" });
-
-			// The nested header depth must win over the legacy depth-1 default so the
-			// woken child does not come up shallower than persisted.
-			expect(fixture.createRuntime.mock.calls[1]?.[0].sessionOptions?.rlmDepth).toBe(2);
+			// A root may not directly reach a depth-two child. The persisted header
+			// is authoritative even when legacy registry metadata omits depth, and denial
+			// must happen before hydration.
+			await expect(
+				internals
+					.createAgentMessageController(() => parentState)
+					.sendAgentMessage({ target: "renamed-worker", message: "report progress" }),
+			).rejects.toThrow(AGENT_FAMILY_REACH_ERROR);
+			expect(fixture.createRuntime).toHaveBeenCalledOnce();
 		} finally {
 			rmSync(tempDir, { recursive: true, force: true });
 		}
@@ -7163,7 +8300,7 @@ describe("daemon mode helpers", () => {
 				childId: fixture.childId,
 			})) as { data: { deleted: boolean } };
 			expect(idle.data).toEqual({ deleted: true });
-			expect(internals.sessions.has(childState.activeSessionId)).toBe(false);
+			await vi.waitFor(() => expect(internals.sessions.has(childState.activeSessionId)).toBe(false));
 		} finally {
 			rmSync(tempDir, { recursive: true, force: true });
 		}
@@ -7211,6 +8348,33 @@ describe("daemon mode helpers", () => {
 		}
 	});
 
+	it("reports stale when inactive cleanup preserves a newer child", async () => {
+		const tempDir = mkdtempSync(join(tmpdir(), "prime-agent-daemon-stale-rlm-delete-"));
+		try {
+			const fixture = makePersistedRlmDaemonFixture(tempDir);
+			const internals = fixture.daemon as unknown as {
+				createRuntime(command: Extract<DaemonCommand, { type: "create" }>): Promise<ActiveSessionState>;
+				handleCommand(client: DaemonSocketClient, command: DaemonCommand): Promise<unknown>;
+			};
+			const parent = await internals.createRuntime({ type: "create", sessionPath: fixture.parentSessionFile });
+			const parentSession = parent.runtime.session as unknown as {
+				deleteInactiveRlmSubagent: ReturnType<typeof vi.fn>;
+			};
+			parentSession.deleteInactiveRlmSubagent = vi.fn(async () => "preserved_newer" as const);
+
+			const result = (await internals.handleCommand(makeClient("client-1", parent.activeSessionId), {
+				type: "delete_rlm_subagent",
+				activeSessionId: parent.activeSessionId,
+				childId: fixture.childId,
+			})) as { data: { deleted: boolean; reason?: string } };
+
+			expect(result.data).toEqual({ deleted: false, reason: "stale" });
+			expect(parentSession.deleteInactiveRlmSubagent).toHaveBeenCalledOnce();
+		} finally {
+			rmSync(tempDir, { recursive: true, force: true });
+		}
+	});
+
 	it("deletes a passive child without hydrating it and treats unknown children benignly", async () => {
 		const tempDir = mkdtempSync(join(tmpdir(), "prime-agent-daemon-lazy-rlm-delete-"));
 		try {
@@ -7225,13 +8389,23 @@ describe("daemon mode helpers", () => {
 			};
 			parentSession.deleteInactiveRlmSubagent = async (childId) => {
 				if (childId !== fixture.childId) return "not_found";
+				const persisted = JSON.parse(
+					readFileSync(join(fixture.parentArtifactDir, "rlm-subagents.jsonl"), "utf8"),
+				) as { sessionId: string };
 				await (
 					fixture.daemon as unknown as {
 						createSubagentRuntimeHost(parent: ActiveSessionState): SubagentRuntimeHost;
 					}
 				)
 					.createSubagentRuntimeHost(parentState)
-					.deleteRlmSubagentRuntime(childId);
+					.deleteRlmSubagentRuntime(childId, undefined, {
+						childId,
+						sessionDir: fixture.childSessionDir,
+						sessionFile: fixture.childSessionFile,
+						sessionId: persisted.sessionId,
+						generation: 1,
+						assertCurrent: () => {},
+					});
 				return "deleted";
 			};
 			const client = makeClient("client-1", parentState.activeSessionId);
@@ -7243,19 +8417,20 @@ describe("daemon mode helpers", () => {
 			})) as { data: { deleted: boolean } };
 			expect(unknown.data).toEqual({ deleted: false });
 
-			const result = (await internals.handleCommand(client, {
-				type: "delete_rlm_subagent",
-				activeSessionId: parentState.activeSessionId,
-				childId: fixture.childId,
-			})) as { data: { deleted: boolean } };
-			expect(result.data).toEqual({ deleted: true });
+			await expect(
+				internals.handleCommand(client, {
+					type: "delete_rlm_subagent",
+					activeSessionId: parentState.activeSessionId,
+					childId: fixture.childId,
+				}),
+			).rejects.toMatchObject({ name: "RlmSubagentHostDeletionError", phase: "precommit" });
 			expect(fixture.createRuntime).toHaveBeenCalledOnce();
 			expect(existsSync(fixture.childSessionFile)).toBe(true);
 			const persisted = readFileSync(join(fixture.parentArtifactDir, "rlm-subagents.jsonl"), "utf8")
 				.trim()
 				.split(/\r?\n/)
 				.map((line) => JSON.parse(line) as { childId: string; status: string });
-			expect(persisted.at(-1)).toMatchObject({ childId: fixture.childId, status: "deleted" });
+			expect(persisted.at(-1)).toMatchObject({ childId: fixture.childId, status: "completed" });
 		} finally {
 			rmSync(tempDir, { recursive: true, force: true });
 		}
@@ -7658,6 +8833,7 @@ describe("daemon mode helpers", () => {
 				cwd: tempDir,
 				dispose,
 				session: {
+					beginClosing: vi.fn(),
 					sessionId: "session-1",
 					sessionFile,
 					messages: ["user message"],
@@ -7754,6 +8930,7 @@ describe("daemon mode helpers", () => {
 					await disposeGate;
 				}),
 				session: {
+					beginClosing: vi.fn(),
 					sessionId: "session-1",
 					sessionFile,
 					messages: ["user message"],
@@ -7822,6 +8999,7 @@ describe("daemon mode helpers", () => {
 				...state.runtime,
 				cwd: tempDir,
 				session: {
+					beginClosing: vi.fn(),
 					sessionId: "session-1",
 					sessionFile: join(tempDir, "session.jsonl"),
 					sessionManager: { appendSessionState },
@@ -7882,6 +9060,7 @@ describe("daemon mode helpers", () => {
 					...state.runtime,
 					cwd: tempDir,
 					session: {
+						beginClosing: vi.fn(),
 						sessionId,
 						sessionFile: join(tempDir, `${sessionId}.jsonl`),
 						sessionManager: { appendSessionState },
@@ -8009,6 +9188,7 @@ describe("daemon mode helpers", () => {
 					await disposeGate;
 				}),
 				session: {
+					beginClosing: vi.fn(),
 					sessionId: "session-1",
 					sessionFile: join(tempDir, "session.jsonl"),
 					messages: ["user message"],
@@ -9566,6 +10746,301 @@ describe("daemon mode helpers", () => {
 			}),
 		).rejects.toThrow("Unknown active session: missing");
 	});
+
+	it("delivers disjoint CLI sends while preserving agent-origin catalog ACLs", async () => {
+		const daemon = new AgentDaemon("/tmp/prime-agent-cli-from-state.sock", {
+			defaultSessionConfig: { agentDir: "/tmp", cwd: "/tmp" },
+			createRuntime: vi.fn(),
+		});
+		const { state: fromState } = makeAgentFamilyState("source", "Source");
+		const { state: targetState, acceptAgentMessagePrompt } = makeAgentFamilyState("target", "Target");
+		const agentFamilyCatalogEntries = vi.fn(async () =>
+			Object.freeze([
+				{
+					id: fromState.runtime.session.sessionId,
+					depth: 1,
+					status: "running" as const,
+					parentSessionId: "source-parent",
+				},
+				{
+					id: targetState.runtime.session.sessionId,
+					depth: 1,
+					status: "running" as const,
+					parentSessionId: "target-parent",
+				},
+			]),
+		);
+		const internals = daemon as unknown as {
+			sessions: Map<string, ActiveSessionState>;
+			agentFamilyCatalogEntries: typeof agentFamilyCatalogEntries;
+			sendAgentSessionMessage(options: {
+				targetSelector: string;
+				message: string;
+				fromState?: ActiveSessionState;
+				origin: "agent" | "cli";
+			}): Promise<unknown>;
+		};
+		internals.sessions.set(fromState.activeSessionId, fromState);
+		internals.sessions.set(targetState.activeSessionId, targetState);
+		internals.agentFamilyCatalogEntries = agentFamilyCatalogEntries;
+
+		await expect(
+			internals.sendAgentSessionMessage({
+				targetSelector: targetState.activeSessionId,
+				message: "CLI delivery ignores the family reach ACL",
+				fromState,
+				origin: "cli",
+			}),
+		).resolves.toMatchObject({
+			deliveryStatus: "delivered",
+			target: { activeSessionId: targetState.activeSessionId },
+		});
+		expect(acceptAgentMessagePrompt.mock.calls[0]?.[1]).toMatchObject({
+			customMessage: { details: { fromRelationship: undefined } },
+		});
+		await expect(
+			internals.sendAgentSessionMessage({
+				targetSelector: targetState.activeSessionId,
+				message: "agent ACL must reject this",
+				fromState,
+				origin: "agent",
+			}),
+		).rejects.toThrow(AGENT_FAMILY_REACH_ERROR);
+		expect(acceptAgentMessagePrompt).toHaveBeenCalledOnce();
+	});
+
+	it("labels CLI sibling sends from an authoritative depth-1 catalog", async () => {
+		const daemon = new AgentDaemon("/tmp/prime-agent-cli-sibling-label.sock", {
+			defaultSessionConfig: { agentDir: "/tmp", cwd: "/tmp" },
+			createRuntime: vi.fn(),
+		});
+		const { state: parentState } = makeAgentFamilyState("parent", "Parent");
+		const { state: fromState } = makeAgentFamilyState("source", "Source", parentState);
+		const { state: targetState, acceptAgentMessagePrompt } = makeAgentFamilyState("target", "Target", parentState);
+		const agentFamilyCatalogEntries = vi.fn(async () =>
+			Object.freeze([
+				{
+					id: parentState.runtime.session.sessionId,
+					depth: 0,
+					status: "running" as const,
+				},
+				{
+					id: fromState.runtime.session.sessionId,
+					depth: 1,
+					status: "running" as const,
+					parentSessionId: parentState.runtime.session.sessionId,
+				},
+				{
+					id: targetState.runtime.session.sessionId,
+					depth: 1,
+					status: "running" as const,
+					parentSessionId: parentState.runtime.session.sessionId,
+				},
+			]),
+		);
+		const internals = daemon as unknown as {
+			sessions: Map<string, ActiveSessionState>;
+			agentFamilyCatalogEntries: typeof agentFamilyCatalogEntries;
+			sendAgentSessionMessage(options: {
+				targetSelector: string;
+				message: string;
+				fromState?: ActiveSessionState;
+				origin: "agent" | "cli";
+			}): Promise<unknown>;
+		};
+		internals.sessions.set(parentState.activeSessionId, parentState);
+		internals.sessions.set(fromState.activeSessionId, fromState);
+		internals.sessions.set(targetState.activeSessionId, targetState);
+		internals.agentFamilyCatalogEntries = agentFamilyCatalogEntries;
+
+		await expect(
+			internals.sendAgentSessionMessage({
+				targetSelector: targetState.activeSessionId,
+				message: "sent by the CLI sibling",
+				fromState,
+				origin: "cli",
+			}),
+		).resolves.toMatchObject({ deliveryStatus: "delivered" });
+		expect(agentFamilyCatalogEntries).toHaveBeenCalledOnce();
+		expect(acceptAgentMessagePrompt.mock.calls[0]?.[1]).toMatchObject({
+			customMessage: { details: { fromRelationship: "sibling" } },
+		});
+	});
+
+	it("omits a CLI sibling label when the catalog has ambiguous parents", async () => {
+		const daemon = new AgentDaemon("/tmp/prime-agent-cli-ambiguous-sibling.sock", {
+			defaultSessionConfig: { agentDir: "/tmp", cwd: "/tmp" },
+			createRuntime: vi.fn(),
+		});
+		const { state: firstParent } = makeAgentFamilyState("first-parent", "First parent");
+		const { state: fromState } = makeAgentFamilyState("source", "Source", firstParent);
+		const { state: targetState, acceptAgentMessagePrompt } = makeAgentFamilyState("target", "Target", firstParent);
+		const agentFamilyCatalogEntries = vi.fn(async () =>
+			Object.freeze([
+				{
+					id: firstParent.runtime.session.sessionId,
+					depth: 0,
+					status: "running" as const,
+				},
+				{
+					id: firstParent.runtime.session.sessionId,
+					depth: 0,
+					status: "running" as const,
+				},
+				{
+					id: fromState.runtime.session.sessionId,
+					depth: 1,
+					status: "running" as const,
+					parentSessionId: firstParent.runtime.session.sessionId,
+				},
+				{
+					id: targetState.runtime.session.sessionId,
+					depth: 1,
+					status: "running" as const,
+					parentSessionId: firstParent.runtime.session.sessionId,
+				},
+			]),
+		);
+		const internals = daemon as unknown as {
+			sessions: Map<string, ActiveSessionState>;
+			agentFamilyCatalogEntries: typeof agentFamilyCatalogEntries;
+			sendAgentSessionMessage(options: {
+				targetSelector: string;
+				message: string;
+				fromState?: ActiveSessionState;
+				origin: "agent" | "cli";
+			}): Promise<unknown>;
+		};
+		internals.sessions.set(fromState.activeSessionId, fromState);
+		internals.sessions.set(targetState.activeSessionId, targetState);
+		internals.agentFamilyCatalogEntries = agentFamilyCatalogEntries;
+
+		await expect(
+			internals.sendAgentSessionMessage({
+				targetSelector: targetState.activeSessionId,
+				message: "sent with ambiguous parent evidence",
+				fromState,
+				origin: "cli",
+			}),
+		).resolves.toMatchObject({ deliveryStatus: "delivered" });
+		expect(agentFamilyCatalogEntries).toHaveBeenCalledOnce();
+		expect(acceptAgentMessagePrompt.mock.calls[0]?.[1]).toMatchObject({
+			customMessage: { details: { fromRelationship: undefined } },
+		});
+	});
+
+	it.each(["sender", "target"] as const)(
+		"delivers an unlabeled CLI message with a duplicate %s endpoint while agent origin rejects it",
+		async (duplicate) => {
+			const daemon = new AgentDaemon(`/tmp/prime-agent-cli-duplicate-${duplicate}.sock`, {
+				defaultSessionConfig: { agentDir: "/tmp", cwd: "/tmp" },
+				createRuntime: vi.fn(),
+			});
+			const { state: fromState } = makeAgentFamilyState("source", "Source");
+			const { state: targetState, acceptAgentMessagePrompt } = makeAgentFamilyState("target", "Target");
+			const fromEntry = {
+				id: fromState.runtime.session.sessionId,
+				depth: 0,
+				status: "running" as const,
+			};
+			const targetEntry = {
+				id: targetState.runtime.session.sessionId,
+				depth: 0,
+				status: "running" as const,
+			};
+			const duplicateEntry = duplicate === "sender" ? fromEntry : targetEntry;
+			const agentFamilyCatalogEntries = vi.fn(async () =>
+				Object.freeze([fromEntry, targetEntry, { ...duplicateEntry }]),
+			);
+			const internals = daemon as unknown as {
+				sessions: Map<string, ActiveSessionState>;
+				agentFamilyCatalogEntries: typeof agentFamilyCatalogEntries;
+				sendAgentSessionMessage(options: {
+					targetSelector: string;
+					message: string;
+					fromState?: ActiveSessionState;
+					origin: "agent" | "cli";
+				}): Promise<unknown>;
+			};
+			internals.sessions.set(fromState.activeSessionId, fromState);
+			internals.sessions.set(targetState.activeSessionId, targetState);
+			internals.agentFamilyCatalogEntries = agentFamilyCatalogEntries;
+
+			await expect(
+				internals.sendAgentSessionMessage({
+					targetSelector: targetState.activeSessionId,
+					message: "CLI delivery treats topology as advisory",
+					fromState,
+					origin: "cli",
+				}),
+			).resolves.toMatchObject({ deliveryStatus: "delivered" });
+			expect(acceptAgentMessagePrompt.mock.calls[0]?.[1]).toMatchObject({
+				customMessage: { details: { fromRelationship: undefined } },
+			});
+			await expect(
+				internals.sendAgentSessionMessage({
+					targetSelector: targetState.activeSessionId,
+					message: "agent origin rejects ambiguous authority",
+					fromState,
+					origin: "agent",
+				}),
+			).rejects.toThrow(AGENT_FAMILY_REACH_ERROR);
+			expect(acceptAgentMessagePrompt).toHaveBeenCalledOnce();
+		},
+	);
+
+	it("delivers an unlabeled CLI message when catalog acquisition fails while agent origin rejects it", async () => {
+		const daemon = new AgentDaemon("/tmp/prime-agent-cli-catalog-failure.sock", {
+			defaultSessionConfig: { agentDir: "/tmp", cwd: "/tmp" },
+			createRuntime: vi.fn(),
+		});
+		const { state: fromState } = makeAgentFamilyState("source", "Source");
+		const { state: targetState, acceptAgentMessagePrompt } = makeAgentFamilyState("target", "Target");
+		const catalogError = new Error("catalog unavailable");
+		const agentFamilyCatalogEntries = vi.fn(async () => {
+			throw catalogError;
+		});
+		const log = vi.fn();
+		const internals = daemon as unknown as {
+			sessions: Map<string, ActiveSessionState>;
+			agentFamilyCatalogEntries: typeof agentFamilyCatalogEntries;
+			log: typeof log;
+			sendAgentSessionMessage(options: {
+				targetSelector: string;
+				message: string;
+				fromState?: ActiveSessionState;
+				origin: "agent" | "cli";
+			}): Promise<unknown>;
+		};
+		internals.sessions.set(fromState.activeSessionId, fromState);
+		internals.sessions.set(targetState.activeSessionId, targetState);
+		internals.agentFamilyCatalogEntries = agentFamilyCatalogEntries;
+		internals.log = log;
+
+		await expect(
+			internals.sendAgentSessionMessage({
+				targetSelector: targetState.activeSessionId,
+				message: "CLI delivery survives catalog failure",
+				fromState,
+				origin: "cli",
+			}),
+		).resolves.toMatchObject({ deliveryStatus: "delivered" });
+		expect(log).toHaveBeenCalledWith(
+			"Agent family catalog unavailable for CLI message relationship: catalog unavailable",
+		);
+		expect(acceptAgentMessagePrompt.mock.calls[0]?.[1]).toMatchObject({
+			customMessage: { details: { fromRelationship: undefined } },
+		});
+		await expect(
+			internals.sendAgentSessionMessage({
+				targetSelector: targetState.activeSessionId,
+				message: "agent origin rejects catalog failure",
+				fromState,
+				origin: "agent",
+			}),
+		).rejects.toBe(catalogError);
+		expect(acceptAgentMessagePrompt).toHaveBeenCalledOnce();
+	});
 });
 
 type CronAdmissionActivity = Partial<{
@@ -9694,7 +11169,7 @@ function makePersistedRlmDaemonFixture(
 	const childId = "child-1";
 	const childSessionDir = join(parentArtifactDir, "sub-1234abcd");
 	const childManager = SessionManager.create(tempDir, childSessionDir);
-	childManager.newSession({ parentSession: parentSessionFile });
+	childManager.newSession({ parentSession: parentSessionFile, rlmDepth: 1 });
 	childManager.appendSessionInfo("spawn-worker");
 	childManager.appendSessionInfo("renamed-worker");
 	childManager.appendMessage({ role: "user", content: "complete this task", timestamp: 1 });
@@ -9708,7 +11183,7 @@ function makePersistedRlmDaemonFixture(
 	mkdirSync(childArtifactDir, { recursive: true });
 	const grandchildSessionDir = join(childSessionDir, "sub-deadbeef");
 	const grandchildManager = SessionManager.create(tempDir, grandchildSessionDir);
-	grandchildManager.newSession({ parentSession: childSessionFile });
+	grandchildManager.newSession({ parentSession: childSessionFile, rlmDepth: 2 });
 	grandchildManager.appendSessionInfo("nested-worker");
 	grandchildManager.appendMessage({ role: "user", content: "complete the nested task", timestamp: 2 });
 	grandchildManager.flushNow();
@@ -9722,6 +11197,7 @@ function makePersistedRlmDaemonFixture(
 			sessionName: "nested-worker",
 			sessionDir: grandchildSessionDir,
 			sessionFile: grandchildSessionFile,
+			sessionId: grandchildManager.getSessionId(),
 			parentSessionId: childManager.getSessionId(),
 			parentSessionFile: childSessionFile,
 			rlmDepth: 2,
@@ -9741,6 +11217,7 @@ function makePersistedRlmDaemonFixture(
 			sessionName: "spawn-worker",
 			sessionDir: childSessionDir,
 			sessionFile: childSessionFile,
+			sessionId: childManager.getSessionId(),
 			parentSessionId: parentManager.getSessionId(),
 			parentSessionFile,
 			rlmDepth: 1,
@@ -9824,9 +11301,12 @@ function makePersistedRlmDaemonFixture(
 		parentArtifactDir,
 		parentSessionId: parentManager.getSessionId(),
 		childId,
+		childSessionId: childManager.getSessionId(),
 		childSessionFile,
 		childSessionDir,
+		childArtifactDir,
 		grandchildId,
+		grandchildSessionId: grandchildManager.getSessionId(),
 		grandchildSessionFile,
 	};
 }
@@ -9847,6 +11327,7 @@ function makeRuntimeSession(
 			return sessionManager.getSessionName();
 		},
 		setSubagentRuntimeHost: vi.fn(),
+		beginClosing: vi.fn(),
 		getRlmChildRunStatus: vi.fn(() => "running"),
 		registerRlmChildSession: vi.fn(() => true),
 		releaseRlmChildSession: vi.fn(() => vi.fn()),
@@ -9898,6 +11379,7 @@ function makeAgentFamilyState(
 			isSessionActive: false,
 			hasAcceptedPromptInFlight: false,
 			unfinishedActionCount: 0,
+			beginClosing: vi.fn(),
 			messages: [],
 			state: { pendingToolCalls: new Set(), streamingMessage: undefined },
 			sessionManager: {
@@ -9912,6 +11394,689 @@ function makeAgentFamilyState(
 	return { state, acceptAgentMessagePrompt };
 }
 
+describe("daemon tombstoned retirement", () => {
+	it("returns from host deletion while an exact tombstoned close remains gated and hidden", async () => {
+		const daemon = new AgentDaemon("/tmp/gated-retirement.sock", {
+			defaultSessionConfig: { agentDir: "/tmp", cwd: "/tmp" },
+			createRuntime: vi.fn(),
+		});
+		const parent = makeState("gated-parent");
+		const child = makeState("gated-child", parent.activeSessionId);
+		child.runtime = {
+			...child.runtime,
+			session: { sessionId: "gated-session", sessionFile: "/tmp/child-1.jsonl" },
+		} as ActiveSessionState["runtime"];
+		Object.assign(child.runtime.metadata, { kind: "subagent", rlmChildId: "child-1", sessionDir: "/tmp/child-1" });
+		let release!: () => void;
+		let closed = false;
+		const gate = new Promise<void>((resolve) => {
+			release = resolve;
+		}).then(() => {
+			closed = true;
+		});
+		const internals = daemon as unknown as {
+			sessions: Map<string, ActiveSessionState>;
+			closingSessions: Map<string, unknown>;
+			createSubagentRuntimeHost(parent: ActiveSessionState): SubagentRuntimeHost;
+			isPublicRlmState(state: ActiveSessionState): boolean;
+			recordRlmSubagentDeletion: ReturnType<typeof vi.fn>;
+			readLatestRlmSubagentRegistry: ReturnType<typeof vi.fn>;
+			closeSession: ReturnType<typeof vi.fn>;
+		};
+		internals.sessions.set(parent.activeSessionId, parent);
+		internals.sessions.set(child.activeSessionId, child);
+		internals.readLatestRlmSubagentRegistry = vi.fn(async () => [
+			{ childId: "child-1", sessionDir: "/tmp/child-1", sessionFile: child.runtime.session.sessionFile },
+		]);
+		internals.recordRlmSubagentDeletion = vi.fn(async () => "tombstoned" as const);
+		internals.closeSession = vi.fn(() => {
+			internals.closingSessions.set(child.activeSessionId, {});
+			return gate;
+		});
+		const result = await internals
+			.createSubagentRuntimeHost(parent)
+			.deleteRlmSubagentRuntime("child-1", child.runtime.session);
+		expect(result).toEqual({ deletionDurability: "tombstoned" });
+		expect(internals.recordRlmSubagentDeletion).toHaveBeenCalledOnce();
+		expect(internals.closeSession).toHaveBeenCalledWith(child, "killed", false);
+		expect(internals.recordRlmSubagentDeletion.mock.invocationCallOrder[0]).toBeLessThan(
+			internals.closeSession.mock.invocationCallOrder[0]!,
+		);
+		expect(closed).toBe(false);
+		expect(internals.isPublicRlmState(child)).toBe(false);
+		release();
+		await gate;
+	});
+
+	it("hides a closing child subtree from daemon lists, targets, and cron jobs", async () => {
+		const daemon = new AgentDaemon("/tmp/closing-subtree.sock", {
+			defaultSessionConfig: { agentDir: "/tmp", cwd: "/tmp" },
+			createRuntime: vi.fn(),
+		});
+		const root = makeState("closing-root");
+		const child = makeState("closing-child", root.activeSessionId);
+		const grandchild = makeState("closing-grandchild", child.activeSessionId);
+		const sibling = makeState("closing-sibling", root.activeSessionId);
+		for (const [state, rlmChildId] of [
+			[root, undefined],
+			[child, "child"],
+			[grandchild, "grandchild"],
+			[sibling, "sibling"],
+		] as const) {
+			state.runtime = {
+				...state.runtime,
+				cwd: "/tmp",
+				diagnostics: [],
+				metadata: {
+					...state.runtime.metadata,
+					kind: state === root ? "top-level" : "subagent",
+					...(rlmChildId ? { rlmChildId } : {}),
+				},
+				session: {
+					sessionId: `session-${state.activeSessionId}`,
+					sessionName: state.activeSessionId,
+					isSessionActive: false,
+					isStreaming: false,
+					isCompacting: false,
+					isBashRunning: false,
+					hasRunningRlmChildren: () => false,
+					messages: [],
+					state: { pendingToolCalls: new Set(), streamingMessage: undefined },
+					unfinishedActionCount: 0,
+					sessionManager: { getCwd: () => "/tmp" },
+					getSessionActionSnapshot: () => ({ queuedCount: 0, steering: [], followUps: [] }),
+				},
+			} as never;
+		}
+		const internals = daemon as unknown as {
+			sessions: Map<string, ActiveSessionState>;
+			closingSessions: Map<string, unknown>;
+			failedTombstonedRlmCloses: Map<string, { state: ActiveSessionState }>;
+			createAgentMessageController(getCurrentState: () => ActiveSessionState): AgentSessionMessageController;
+			handleCommand(client: DaemonSocketClient, command: DaemonCommand): Promise<unknown>;
+			getOrHydrateBoundSessionState(id: string): Promise<ActiveSessionState>;
+			isCronJobRunnableForState(job: AgentCronJob, state: ActiveSessionState, requirePersistedJob: boolean): boolean;
+			isPublicRlmState(state: ActiveSessionState): boolean;
+		};
+		for (const state of [root, child, grandchild, sibling]) internals.sessions.set(state.activeSessionId, state);
+		internals.closingSessions.set(child.activeSessionId, {});
+
+		expect(internals.isPublicRlmState(child)).toBe(false);
+		expect(internals.isPublicRlmState(grandchild)).toBe(false);
+		expect(internals.isPublicRlmState(sibling)).toBe(true);
+		for (const command of [
+			{ type: "get_state", activeSessionId: child.activeSessionId },
+			{ type: "get_connection_state", activeSessionId: child.activeSessionId },
+			{ type: "get_messages", activeSessionId: child.activeSessionId },
+		] as const) {
+			await expect(
+				internals.handleCommand(makeClient("private-read-client", root.activeSessionId), command),
+			).rejects.toThrow("unavailable");
+		}
+		const listed = (await internals.handleCommand(makeClient("list-client", root.activeSessionId), {
+			type: "list",
+		})) as { data: { sessions: SessionSummary[] } };
+		expect(listed.data.sessions.map((session) => session.activeSessionId)).toEqual(
+			expect.arrayContaining([root.activeSessionId, sibling.activeSessionId]),
+		);
+		expect(listed.data.sessions.map((session) => session.activeSessionId)).not.toEqual(
+			expect.arrayContaining([child.activeSessionId, grandchild.activeSessionId]),
+		);
+		const targets = await internals.createAgentMessageController(() => root).listAgents();
+		expect(targets.agents.map((agent) => agent.activeSessionId)).toEqual(
+			expect.arrayContaining([sibling.activeSessionId]),
+		);
+		expect(targets.agents.map((agent) => agent.activeSessionId)).not.toEqual(
+			expect.arrayContaining([child.activeSessionId, grandchild.activeSessionId]),
+		);
+		await expect(internals.getOrHydrateBoundSessionState(grandchild.activeSessionId)).rejects.toThrow("unavailable");
+		const job = { status: "active", activeSessionId: grandchild.activeSessionId } as AgentCronJob;
+		expect(internals.isCronJobRunnableForState(job, grandchild, false)).toBe(false);
+		expect(
+			internals.isCronJobRunnableForState({ ...job, activeSessionId: sibling.activeSessionId }, sibling, false),
+		).toBe(true);
+
+		internals.closingSessions.delete(child.activeSessionId);
+		internals.failedTombstonedRlmCloses.set(child.activeSessionId, { state: child });
+		expect(internals.isPublicRlmState(grandchild)).toBe(false);
+		await expect(
+			internals.handleCommand(makeClient("failed-private-read-client", root.activeSessionId), {
+				type: "get_messages",
+				activeSessionId: child.activeSessionId,
+			}),
+		).rejects.toThrow("unavailable");
+	});
+
+	it("keeps private session reads and scheduled-job catalogs unpublished", async () => {
+		const tempDir = mkdtempSync(join(tmpdir(), "prime-agent-daemon-private-publications-"));
+		try {
+			const daemon = new AgentDaemon(join(tempDir, "daemon.sock"), {
+				defaultSessionConfig: { agentDir: tempDir, cwd: tempDir },
+				createRuntime: vi.fn(),
+			});
+			const privateState = makeState("private-session");
+			privateState.runtime = {
+				...privateState.runtime,
+				metadata: { kind: "top-level", createdAt: 1 },
+				session: {
+					sessionId: "private-stable-id",
+					sessionFile: join(tempDir, "private.jsonl"),
+					sessionManager: {
+						getCwd: () => tempDir,
+						getSessionDir: () => tempDir,
+					},
+				},
+			} as never;
+			const internals = daemon as unknown as {
+				sessions: Map<string, ActiveSessionState>;
+				closingSessions: Map<string, unknown>;
+				cronStore: AgentCronJobStore;
+				handleCommand(client: DaemonSocketClient, command: DaemonCommand): Promise<unknown>;
+				buildSessionListWithPassiveRlmSubagents(
+					activeSessions: ActiveSessionState[],
+					savedSessions: SessionInfo[],
+					scheduledJobs: AgentCronJob[],
+				): Promise<SessionSummary[]>;
+			};
+			internals.sessions.set(privateState.activeSessionId, privateState);
+			internals.closingSessions.set(privateState.activeSessionId, {});
+			const savedInfo = (path: string, id: string, parentSessionPath?: string): SessionInfo => ({
+				path,
+				id,
+				cwd: tempDir,
+				parentSessionPath,
+				rlmDepth: parentSessionPath ? 1 : 0,
+				created: new Date(0),
+				modified: new Date(0),
+				messageCount: 1,
+				firstMessage: id,
+				allMessagesText: id,
+			});
+			const privateSaved = savedInfo(join(tempDir, "private.jsonl"), "private-stable-id");
+			const privateDescendant = savedInfo(
+				join(tempDir, "private-descendant.jsonl"),
+				"private-descendant",
+				privateSaved.path,
+			);
+			const publicSaved = savedInfo(join(tempDir, "public.jsonl"), "public-stable-id");
+			const savedList = await internals.buildSessionListWithPassiveRlmSubagents(
+				[],
+				[privateSaved, privateDescendant, publicSaved],
+				[],
+			);
+			expect(savedList.map((session) => session.sessionId)).toEqual([publicSaved.id]);
+
+			const privateCron = internals.cronStore.create({
+				activeSessionId: privateState.activeSessionId,
+				sessionId: "private-stable-id",
+				sessionFile: join(tempDir, "private.jsonl"),
+				cwd: tempDir,
+				scheduleText: "in 1m",
+				prompt: "private cron",
+				now: new Date("2026-01-01T12:00:00.000Z"),
+			});
+			internals.cronStore.cancel(privateCron.id, new Date("2026-01-01T12:00:01.000Z"));
+			const privateHeartbeat = internals.cronStore.createHeartbeat({
+				activeSessionId: privateState.activeSessionId,
+				sessionId: "private-stable-id",
+				sessionFile: join(tempDir, "private.jsonl"),
+				cwd: tempDir,
+				scheduleText: "every 5m",
+				prompt: "private heartbeat",
+				now: new Date("2026-01-01T12:00:02.000Z"),
+			});
+			const globalCron = internals.cronStore.create({
+				activeSessionId: "unloaded-session",
+				sessionId: "unloaded-stable-id",
+				sessionFile: join(tempDir, "unloaded.jsonl"),
+				cwd: tempDir,
+				scheduleText: "in 2m",
+				prompt: "unloaded cron",
+				now: new Date("2026-01-01T12:00:03.000Z"),
+			});
+
+			const cancel = vi.spyOn(internals.cronStore, "cancel");
+			await expect(
+				internals.handleCommand(makeClient("unscoped-private-cron-cancel", "unloaded-session"), {
+					type: "cron_cancel",
+					jobId: privateCron.id,
+				}),
+			).rejects.toThrow(`No cron job found: ${privateCron.id}`);
+			expect(cancel).not.toHaveBeenCalled();
+			const cancelledGlobalCron = (await internals.handleCommand(
+				makeClient("unscoped-global-cron-cancel", "unloaded-session"),
+				{ type: "cron_cancel", jobId: globalCron.id },
+			)) as { data: { job: AgentCronJob } };
+			expect(cancelledGlobalCron.data.job).toMatchObject({ id: globalCron.id, status: "cancelled" });
+			expect(cancel).toHaveBeenCalledWith(globalCron.id);
+
+			const guardedMutations = [
+				{ type: "restore_next_turn", messages: [] },
+				{ type: "append_custom_message", message: { customType: "test", content: "private" } },
+				{ type: "resume_queue" },
+				{ type: "agent_messages_clear" },
+				{ type: "abort" },
+				{ type: "abort_side_question", sideQuestionId: "side" },
+				{ type: "execute_bash", command: "echo private" },
+				{ type: "execute_bash_and_wait", command: "echo private" },
+				{ type: "abort_bash" },
+				{ type: "cancel_rlm_child", childId: "child" },
+				{ type: "delete_rlm_subagent", childId: "child" },
+				{ type: "clear_queue" },
+				{ type: "abort_and_clear_queue" },
+				{ type: "cron_add", schedule: "in 1m", prompt: "private" },
+				{ type: "cron_cancel", jobId: privateCron.id },
+				{ type: "heartbeat_set", schedule: "every 5m", prompt: "private" },
+				{ type: "set_thinking_level", level: "medium" },
+				{ type: "set_auto_compaction", enabled: true },
+				{ type: "set_auto_retry", enabled: true },
+				{ type: "abort_compaction" },
+				{ type: "abort_branch_summary" },
+				{ type: "abort_retry" },
+				{ type: "reload" },
+				{ type: "export_html" },
+				{ type: "export_jsonl" },
+				{ type: "set_session_name", name: "private" },
+				{ type: "set_session_entry_label", entryId: "entry", label: "private" },
+			] as const;
+			for (const command of guardedMutations) {
+				await expect(
+					internals.handleCommand(makeClient(`private-${command.type}`, "unloaded-session"), {
+						...command,
+						activeSessionId: privateState.activeSessionId,
+					} as DaemonCommand),
+				).rejects.toThrow("unavailable");
+			}
+
+			const reads = [
+				"get_session_header",
+				"get_state",
+				"get_connection_state",
+				"get_messages",
+				"get_session_stats",
+				"get_context_tree",
+				"get_commands",
+				"get_resource_snapshot",
+				"get_model_catalog",
+				"get_available_models",
+				"get_queue",
+				"heartbeat_get",
+				"get_session_context",
+				"get_session_tree",
+				"get_user_messages_for_forking",
+				"get_last_assistant_text",
+				"get_system_prompt",
+				"get_rlm_max_depth_status",
+			] as const;
+			for (const type of reads) {
+				await expect(
+					internals.handleCommand(makeClient(`private-${type}`, "unloaded-session"), {
+						type,
+						activeSessionId: privateState.activeSessionId,
+					} as DaemonCommand),
+				).rejects.toThrow("unavailable");
+			}
+			await expect(
+				internals.handleCommand(makeClient("private-tool", "unloaded-session"), {
+					type: "get_tool_definition",
+					activeSessionId: privateState.activeSessionId,
+					name: "bash",
+				}),
+			).rejects.toThrow("unavailable");
+			await expect(
+				internals.handleCommand(makeClient("private-saved", "unloaded-session"), {
+					type: "list_saved_sessions",
+					activeSessionId: privateState.activeSessionId,
+					scope: "current",
+				}),
+			).rejects.toThrow("unavailable");
+
+			for (const type of ["cron_list", "heartbeats_list"] as const) {
+				await expect(
+					internals.handleCommand(makeClient(`private-${type}`, "unloaded-session"), {
+						type,
+						activeSessionId: privateState.activeSessionId,
+					}),
+				).rejects.toThrow("unavailable");
+			}
+
+			const cronList = (await internals.handleCommand(makeClient("cron-list", "unloaded-session"), {
+				type: "cron_list",
+				includeInactive: true,
+			})) as { data: { jobs: AgentCronJob[] } };
+			expect(cronList.data.jobs.map((job) => job.id)).toEqual([globalCron.id]);
+			const heartbeatList = (await internals.handleCommand(makeClient("heartbeat-list", "unloaded-session"), {
+				type: "heartbeats_list",
+			})) as { data: { heartbeats: Array<{ job: AgentCronJob }> } };
+			expect(heartbeatList.data.heartbeats.map(({ job }) => job.id)).not.toContain(privateHeartbeat.id);
+		} finally {
+			rmSync(tempDir, { recursive: true, force: true });
+		}
+	});
+
+	it("reconciles a detached tombstoned close on bounded timer backoff", async () => {
+		vi.useFakeTimers();
+		try {
+			const daemon = new AgentDaemon("/tmp/tombstoned-close-reconcile.sock", {
+				defaultSessionConfig: { agentDir: "/tmp", cwd: "/tmp" },
+				createRuntime: vi.fn(),
+			});
+			const parent = makeState("retry-parent");
+			const child = makeState("retry-child", parent.activeSessionId);
+			Object.assign(child.runtime.metadata, { kind: "subagent", rlmChildId: "child" });
+			const closeSession = vi
+				.fn<(state: ActiveSessionState, reason: "killed", notify: false) => Promise<void>>()
+				.mockRejectedValueOnce(new Error("one-shot close failure"))
+				.mockResolvedValue(undefined);
+			const internals = daemon as unknown as {
+				sessions: Map<string, ActiveSessionState>;
+				failedTombstonedRlmCloses: Map<string, { error?: unknown }>;
+				detachTombstonedClose(parent: ActiveSessionState, child: ActiveSessionState, id: string): void;
+				closeSession: typeof closeSession;
+			};
+			internals.sessions.set(parent.activeSessionId, parent);
+			internals.sessions.set(child.activeSessionId, child);
+			internals.closeSession = closeSession;
+
+			internals.detachTombstonedClose(parent, child, "child");
+			await vi.runAllTicks();
+			await Promise.resolve();
+			expect(closeSession).toHaveBeenCalledOnce();
+			expect(internals.failedTombstonedRlmCloses.has(child.activeSessionId)).toBe(true);
+			await vi.advanceTimersByTimeAsync(249);
+			expect(closeSession).toHaveBeenCalledOnce();
+			await vi.advanceTimersByTimeAsync(1);
+			expect(closeSession).toHaveBeenCalledTimes(2);
+			expect(internals.failedTombstonedRlmCloses.has(child.activeSessionId)).toBe(false);
+		} finally {
+			vi.useRealTimers();
+		}
+	});
+
+	it("retries a rejected runtime disposal through the exact full tombstoned close", async () => {
+		const tempDir = mkdtempSync(join(tmpdir(), "prime-agent-daemon-retry-tombstoned-dispose-"));
+		try {
+			const fixture = makePersistedRlmDaemonFixture(tempDir);
+			const internals = fixture.daemon as unknown as {
+				sessions: Map<string, ActiveSessionState>;
+				failedTombstonedRlmCloses: Map<string, { error?: unknown }>;
+				createRuntime(command: Extract<DaemonCommand, { type: "create" }>): Promise<ActiveSessionState>;
+				detachTombstonedClose(parent: ActiveSessionState, child: ActiveSessionState, id: string): void;
+			};
+			const parent = await internals.createRuntime({ type: "create", sessionPath: fixture.parentSessionFile });
+			const child = await internals.createRuntime({ type: "create", sessionPath: fixture.childSessionFile });
+			const disposeFailure = new Error("dispose failed");
+			fixture.runtimeSessions[1]!.disposeAsync = vi
+				.fn<() => Promise<void>>()
+				.mockRejectedValueOnce(disposeFailure)
+				.mockResolvedValue(undefined);
+
+			internals.detachTombstonedClose(parent, child, fixture.childId);
+			internals.detachTombstonedClose(parent, child, fixture.childId);
+			await vi.waitFor(() =>
+				expect(internals.failedTombstonedRlmCloses.get(child.activeSessionId)?.error).toBe(disposeFailure),
+			);
+			expect(internals.sessions.get(child.activeSessionId)).toBe(child);
+			expect(fixture.runtimeSessions[1]!.disposeAsync).toHaveBeenCalledOnce();
+
+			internals.detachTombstonedClose(parent, child, fixture.childId);
+			await vi.waitFor(() => {
+				expect(internals.failedTombstonedRlmCloses.has(child.activeSessionId)).toBe(false);
+				expect(internals.sessions.has(child.activeSessionId)).toBe(false);
+			});
+			expect(fixture.runtimeSessions[1]!.disposeAsync).toHaveBeenCalledTimes(2);
+		} finally {
+			rmSync(tempDir, { recursive: true, force: true });
+		}
+	});
+
+	it("keeps a failed tombstoned cascade private and retries its resident subtree", async () => {
+		const daemon = new AgentDaemon("/tmp/retry-tombstoned-cascade.sock", {
+			defaultSessionConfig: { agentDir: "/tmp", cwd: "/tmp" },
+			createRuntime: vi.fn(),
+		});
+		const root = makeState("cascade-root");
+		const parent = makeState("cascade-parent", root.activeSessionId);
+		const descendant = makeState("cascade-descendant", parent.activeSessionId);
+		Object.assign(parent.runtime.metadata, { kind: "subagent", rlmChildId: "parent" });
+		Object.assign(descendant.runtime.metadata, { kind: "subagent", rlmChildId: "descendant" });
+		const cascadeFailure = new Error("descendant dispose failed");
+		const descendantDispose = vi
+			.fn<() => Promise<void>>()
+			.mockRejectedValueOnce(cascadeFailure)
+			.mockResolvedValue(undefined);
+		for (const [state, dispose] of [
+			[parent, vi.fn(async () => {})],
+			[descendant, descendantDispose],
+		] as const) {
+			state.extensionUiRequests = new Map();
+			state.runtime = {
+				...state.runtime,
+				dispose,
+				session: {
+					sessionId: `session-${state.activeSessionId}`,
+					sessionFile: undefined,
+					isBashRunning: false,
+					abort: vi.fn(async () => {}),
+				},
+			} as unknown as ActiveSessionState["runtime"];
+		}
+		const internals = daemon as unknown as {
+			sessions: Map<string, ActiveSessionState>;
+			failedTombstonedRlmCloses: Map<string, { error?: unknown }>;
+			detachTombstonedClose(root: ActiveSessionState, child: ActiveSessionState, id: string): void;
+			isPublicRlmState(state: ActiveSessionState): boolean;
+			cancelScheduledJobsForSession: ReturnType<typeof vi.fn>;
+			isEmptyDraftContent: ReturnType<typeof vi.fn>;
+			abortBashForClose: ReturnType<typeof vi.fn>;
+			recordWorkerRecoveryState: ReturnType<typeof vi.fn>;
+			broadcastToSession: ReturnType<typeof vi.fn>;
+		};
+		for (const state of [root, parent, descendant]) internals.sessions.set(state.activeSessionId, state);
+		internals.cancelScheduledJobsForSession = vi.fn();
+		internals.isEmptyDraftContent = vi.fn(() => true);
+		internals.abortBashForClose = vi.fn(async () => {});
+		internals.recordWorkerRecoveryState = vi.fn();
+		internals.broadcastToSession = vi.fn();
+
+		internals.detachTombstonedClose(root, parent, "parent");
+		await vi.waitFor(() =>
+			expect(internals.failedTombstonedRlmCloses.get(parent.activeSessionId)?.error).toBe(cascadeFailure),
+		);
+		expect(internals.sessions.get(parent.activeSessionId)).toBe(parent);
+		expect(internals.sessions.get(descendant.activeSessionId)).toBe(descendant);
+		expect(internals.isPublicRlmState(parent)).toBe(false);
+		expect(internals.isPublicRlmState(descendant)).toBe(false);
+
+		internals.detachTombstonedClose(root, parent, "parent");
+		await vi.waitFor(() => {
+			expect(internals.failedTombstonedRlmCloses.has(parent.activeSessionId)).toBe(false);
+			expect(internals.sessions.has(parent.activeSessionId)).toBe(false);
+			expect(internals.sessions.has(descendant.activeSessionId)).toBe(false);
+		});
+		expect(descendantDispose).toHaveBeenCalledTimes(2);
+	});
+
+	it("retries a tombstoned close that failed before disposal", async () => {
+		const tempDir = mkdtempSync(join(tmpdir(), "prime-agent-daemon-retry-tombstoned-pre-dispose-"));
+		try {
+			const fixture = makePersistedRlmDaemonFixture(tempDir);
+			const internals = fixture.daemon as unknown as {
+				sessions: Map<string, ActiveSessionState>;
+				failedTombstonedRlmCloses: Map<string, { error?: unknown }>;
+				createRuntime(command: Extract<DaemonCommand, { type: "create" }>): Promise<ActiveSessionState>;
+				detachTombstonedClose(parent: ActiveSessionState, child: ActiveSessionState, id: string): void;
+				cancelScheduledJobsForSession: ReturnType<typeof vi.fn>;
+			};
+			const parent = await internals.createRuntime({ type: "create", sessionPath: fixture.parentSessionFile });
+			const child = await internals.createRuntime({ type: "create", sessionPath: fixture.childSessionFile });
+			const preDisposeFailure = new Error("pre-dispose close failed");
+			const cancelScheduledJobsForSession = vi.fn().mockImplementationOnce(() => {
+				throw preDisposeFailure;
+			});
+			internals.cancelScheduledJobsForSession = cancelScheduledJobsForSession;
+
+			internals.detachTombstonedClose(parent, child, fixture.childId);
+			await vi.waitFor(() =>
+				expect(internals.failedTombstonedRlmCloses.get(child.activeSessionId)?.error).toBe(preDisposeFailure),
+			);
+			expect(internals.sessions.get(child.activeSessionId)).toBe(child);
+			expect(fixture.runtimeSessions[1]!.disposeAsync).not.toHaveBeenCalled();
+
+			internals.detachTombstonedClose(parent, child, fixture.childId);
+			await vi.waitFor(() => {
+				expect(internals.failedTombstonedRlmCloses.has(child.activeSessionId)).toBe(false);
+				expect(internals.sessions.has(child.activeSessionId)).toBe(false);
+			});
+			expect(cancelScheduledJobsForSession).toHaveBeenCalledTimes(2);
+			expect(fixture.runtimeSessions[1]!.disposeAsync).toHaveBeenCalledOnce();
+		} finally {
+			rmSync(tempDir, { recursive: true, force: true });
+		}
+	});
+
+	it.each(["completed", "killed"] as const)(
+		"irrevocably retires a non-tombstoned %s close after cleanup failure",
+		async (reason) => {
+			const daemon = new AgentDaemon(`/tmp/retire-${reason}.sock`, {
+				defaultSessionConfig: { agentDir: "/tmp", cwd: "/tmp" },
+				createRuntime: vi.fn(),
+			});
+			const state = makeState(`retire-${reason}`);
+			const client = makeClient(`retire-client-${reason}`, state.activeSessionId);
+			state.clients.add(client);
+			const cleanupFailure = new Error(`${reason} archive failed`);
+			state.extensionUiRequests = new Map();
+			state.runtime = {
+				...state.runtime,
+				dispose: vi.fn(async () => {}),
+				releaseSessionLease: vi.fn(),
+				session: {
+					sessionId: `retire-session-${reason}`,
+					sessionFile: `/tmp/retire-${reason}.jsonl`,
+					messages: ["content"],
+					isBashRunning: false,
+					abort: vi.fn(async () => {}),
+					sessionManager: {
+						appendSessionState: vi.fn(() => {
+							throw cleanupFailure;
+						}),
+						hasUserContent: () => true,
+					},
+				},
+			} as never;
+			const internals = daemon as unknown as {
+				sessions: Map<string, ActiveSessionState>;
+				closeSession(state: ActiveSessionState, reason: "completed" | "killed"): Promise<void>;
+				handleCommand(client: DaemonSocketClient, command: DaemonCommand): Promise<unknown>;
+				createAgentMessageController(getCurrentState: () => ActiveSessionState): AgentSessionMessageController;
+			};
+			internals.sessions.set(state.activeSessionId, state);
+
+			await expect(internals.closeSession(state, reason)).rejects.toBe(cleanupFailure);
+			expect(internals.sessions.has(state.activeSessionId)).toBe(false);
+			expect(state.clients.size).toBe(0);
+			expect(client.attachedActiveSessionIds.has(state.activeSessionId)).toBe(false);
+			const listed = (await internals.handleCommand(makeClient(`list-${reason}`, "other"), {
+				type: "list",
+			})) as { data: { sessions: SessionSummary[] } };
+			expect(listed.data.sessions.map((session) => session.activeSessionId)).not.toContain(state.activeSessionId);
+			const targets = await internals.createAgentMessageController(() => makeState("other")).listAgents();
+			expect(targets.agents.map((agent) => agent.activeSessionId)).not.toContain(state.activeSessionId);
+		},
+	);
+
+	it("retains a failed close only for its exact tombstoned record", async () => {
+		const daemon = new AgentDaemon("/tmp/exact-tombstoned-close.sock", {
+			defaultSessionConfig: { agentDir: "/tmp", cwd: "/tmp" },
+			createRuntime: vi.fn(),
+		});
+		const cleanupFailure = new Error("archive failed");
+		const ordinary = makeState("ordinary-subagent-close");
+		const tombstoned = makeState("tombstoned-subagent-close");
+		const releases = new Map<ActiveSessionState, ReturnType<typeof vi.fn>>();
+		for (const state of [ordinary, tombstoned]) {
+			const releaseSessionLease = vi.fn();
+			releases.set(state, releaseSessionLease);
+			state.extensionUiRequests = new Map();
+			state.runtime = {
+				...state.runtime,
+				claimSessionLeaseReleaseForDaemon: () => true,
+				dispose: vi.fn(async () => {}),
+				releaseSessionLease,
+				session: {
+					sessionId: `session-${state.activeSessionId}`,
+					sessionFile: `/tmp/${state.activeSessionId}.jsonl`,
+					messages: ["content"],
+					isBashRunning: false,
+					abort: vi.fn(async () => {}),
+					sessionManager: {
+						appendSessionState: vi.fn(() => {
+							throw cleanupFailure;
+						}),
+						hasUserContent: () => true,
+					},
+				},
+			} as never;
+		}
+		const internals = daemon as unknown as {
+			sessions: Map<string, ActiveSessionState>;
+			failedTombstonedRlmCloses: Map<string, { state: ActiveSessionState }>;
+			closeSession(state: ActiveSessionState, reason: "killed"): Promise<void>;
+		};
+		internals.sessions.set(ordinary.activeSessionId, ordinary);
+		internals.sessions.set(tombstoned.activeSessionId, tombstoned);
+		internals.failedTombstonedRlmCloses.set(tombstoned.activeSessionId, { state: tombstoned });
+
+		await expect(internals.closeSession(ordinary, "killed")).rejects.toBe(cleanupFailure);
+		expect(internals.sessions.has(ordinary.activeSessionId)).toBe(false);
+		expect(releases.get(ordinary)).toHaveBeenCalledOnce();
+
+		await expect(internals.closeSession(tombstoned, "killed")).rejects.toBe(cleanupFailure);
+		expect(internals.sessions.get(tombstoned.activeSessionId)).toBe(tombstoned);
+		expect(releases.get(tombstoned)).not.toHaveBeenCalled();
+	});
+
+	it("keeps a tombstoned close lease until its full cleanup retry succeeds", async () => {
+		vi.useFakeTimers();
+		const tempDir = mkdtempSync(join(tmpdir(), "prime-agent-daemon-tombstone-lease-"));
+		try {
+			vi.stubEnv("PRIME_AGENT_INTERNAL_SESSION_LEASES", "1");
+			vi.stubEnv("PRIME_AGENT_INTERNAL_SESSION_LEASE_OWNER_ID", "tombstone-lease");
+			const fixture = makePersistedRlmDaemonFixture(tempDir);
+			const internals = fixture.daemon as unknown as {
+				sessions: Map<string, ActiveSessionState>;
+				failedTombstonedRlmCloses: Map<string, { error?: unknown }>;
+				createRuntime(command: Extract<DaemonCommand, { type: "create" }>): Promise<ActiveSessionState>;
+				detachTombstonedClose(parent: ActiveSessionState, child: ActiveSessionState, id: string): void;
+			};
+			const parent = await internals.createRuntime({ type: "create", sessionPath: fixture.parentSessionFile });
+			const child = await internals.createRuntime({ type: "create", sessionPath: fixture.childSessionFile });
+			const archiveFailure = new Error("archive failed");
+			vi.spyOn(child.runtime.session.sessionManager, "appendSessionState")
+				.mockImplementationOnce(() => {
+					throw archiveFailure;
+				})
+				.mockImplementation(() => undefined as never);
+
+			internals.detachTombstonedClose(parent, child, fixture.childId);
+			await vi.waitFor(() =>
+				expect(internals.failedTombstonedRlmCloses.get(child.activeSessionId)?.error).toBe(archiveFailure),
+			);
+			expect(() => acquireSessionLease(fixture.childSessionFile, tempDir)).toThrow();
+			await vi.advanceTimersByTimeAsync(250);
+			await vi.waitFor(() => expect(internals.sessions.has(child.activeSessionId)).toBe(false));
+			const reopened = acquireSessionLease(fixture.childSessionFile, tempDir);
+			expect(reopened).toBeDefined();
+			reopened?.release();
+		} finally {
+			vi.unstubAllEnvs();
+			vi.useRealTimers();
+			rmSync(tempDir, { recursive: true, force: true });
+		}
+	});
+});
+
 function makeState(activeSessionId: string, parentActiveSessionId?: string): ActiveSessionState {
 	return {
 		activeSessionId,
@@ -9924,6 +12089,7 @@ function makeState(activeSessionId: string, parentActiveSessionId?: string): Act
 				createdAt: 1,
 				parentActiveSessionId,
 			},
+			session: { beginClosing: vi.fn() },
 		},
 	} as unknown as ActiveSessionState;
 }

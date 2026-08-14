@@ -1,5 +1,5 @@
 import { copyFileSync, existsSync, mkdirSync } from "node:fs";
-import { basename, join, resolve } from "node:path";
+import { basename, dirname, join, resolve } from "node:path";
 import type { AgentSession } from "./agent-session.js";
 import type { AgentSessionRuntimeConfig } from "./agent-session-config.js";
 import type {
@@ -11,7 +11,12 @@ import { flushAgentTraceUpload } from "./agent-traces.js";
 import { isNoModelsAvailableMessage } from "./auth-guidance.js";
 import type { ReplacedSessionContext, SessionShutdownEvent, SessionStartEvent } from "./extensions/index.js";
 import { emitSessionShutdownEvent } from "./extensions/runner.js";
-import type { CreateRlmSubagentRuntimeOptions, RlmSubagentRuntime, SubagentRuntimeHost } from "./rlm-runtime.js";
+import type {
+	CreateRlmSubagentRuntimeOptions,
+	RlmSubagentDeletionAuthority,
+	RlmSubagentRuntime,
+	SubagentRuntimeHost,
+} from "./rlm-runtime.js";
 import type { CreateAgentSessionResult } from "./sdk.js";
 import { assertSessionCwdExists } from "./session-cwd.js";
 import { SessionImportFileNotFoundError } from "./session-import-errors.js";
@@ -91,6 +96,8 @@ export class AgentSessionRuntime implements SubagentRuntimeHost {
 	private subagentRuntimeHost?: SubagentRuntimeHost;
 	private subagentRuntimes = new Map<string, AgentSessionRuntime>();
 	private disposePromise?: Promise<void>;
+	private disposeStarted = false;
+	private sessionLeaseReleaseDeferred = false;
 
 	constructor(
 		private _session: AgentSession,
@@ -253,7 +260,22 @@ export class AgentSessionRuntime implements SubagentRuntimeHost {
 		}
 	}
 
-	private releaseSessionLease(): void {
+	/**
+	 * Atomically defer lease release to the daemon before teardown begins.
+	 *
+	 * A false result means another caller already began disposal (and therefore
+	 * owns its normal release) or there is no lease to defer. Callers must not
+	 * release after a false result.
+	 */
+	claimSessionLeaseReleaseForDaemon(): boolean {
+		if (this.sessionLeaseReleaseDeferred) return true;
+		if (this.disposeStarted || !this._sessionLease) return false;
+		this.sessionLeaseReleaseDeferred = true;
+		return true;
+	}
+
+	/** Release the runtime-owned session-file lease after its daemon has committed retirement. */
+	releaseSessionLease(): void {
 		this._sessionLease?.release();
 		this._sessionLease = undefined;
 	}
@@ -394,21 +416,67 @@ export class AgentSessionRuntime implements SubagentRuntimeHost {
 		return runtime;
 	}
 
-	async deleteRlmSubagentRuntime(childId: string, session: AgentSession): Promise<void> {
+	async deleteRlmSubagentRuntime(
+		childId: string,
+		session: AgentSession,
+		authority?: RlmSubagentDeletionAuthority,
+	): Promise<import("./rlm-runtime.js").RlmSubagentHostDeletionResult> {
+		// Inline teardown has no daemon append, so the exact coordinator token is
+		// its sole pre-destruction fence.
+		authority?.assertCurrent();
 		const runtime = this.subagentRuntimes.get(childId);
 		if (!runtime) {
-			await session.disposeAsync();
-			return;
+			// With no resident object there is no exact-object fence. A directory
+			// match alone cannot authorize disposing a supplied same-id incarnation.
+			throw new Error("RLM subagent runtime incarnation is no longer resident");
 		}
-		this.subagentRuntimes.delete(childId);
-		const shouldDisposeStaleSession = runtime.session !== session;
-		try {
-			await runtime.dispose();
-		} finally {
-			if (shouldDisposeStaleSession) {
-				await session.disposeAsync();
+		// A child id can be recycled after an older deletion attempt yields. Any
+		// present coordinator authority must name a complete saved-session
+		// incarnation before it can destroy either the resident or a retained object.
+		if (
+			authority &&
+			(authority.childId !== childId ||
+				runtime.metadata.rlmChildId !== authority.childId ||
+				typeof authority.sessionFile !== "string" ||
+				authority.sessionFile.length === 0 ||
+				typeof authority.sessionId !== "string" ||
+				authority.sessionId.length === 0)
+		) {
+			authority.assertCurrent();
+			throw new Error("RLM subagent deletion authority does not match runtime incarnation");
+		}
+		if (runtime.session !== session) {
+			// Dispose only the exact retained object named by the authority. Leave a
+			// newer map-resident incarnation intact.
+			if (
+				!authority ||
+				typeof session.sessionFile !== "string" ||
+				dirname(session.sessionFile) !== authority.sessionDir ||
+				session.sessionFile !== authority.sessionFile ||
+				session.sessionId !== authority.sessionId
+			) {
+				authority?.assertCurrent();
+				throw new Error("RLM subagent deletion does not match runtime incarnation");
 			}
+			authority.assertCurrent();
+			await session.disposeAsync();
+			return { deletionDurability: "absent" };
 		}
+		if (
+			authority &&
+			(runtime.metadata.sessionDir !== authority.sessionDir ||
+				runtime.session.sessionFile !== authority.sessionFile ||
+				runtime.session.sessionId !== authority.sessionId)
+		) {
+			authority.assertCurrent();
+			throw new Error("RLM subagent deletion authority does not match runtime incarnation");
+		}
+		authority?.assertCurrent();
+		await runtime.dispose();
+		// Disposal may yield while a newer runtime reuses the child id. Remove only
+		// the exact object this attempt fenced, and retain it for retry on failure.
+		if (this.subagentRuntimes.get(childId) === runtime) this.subagentRuntimes.delete(childId);
+		return { deletionDurability: "absent" };
 	}
 
 	private async finishSessionReplacement(withSession?: (ctx: ReplacedSessionContext) => Promise<void>): Promise<void> {
@@ -704,6 +772,7 @@ export class AgentSessionRuntime implements SubagentRuntimeHost {
 	}
 
 	private async disposeOnce(): Promise<void> {
+		this.session.beginClosing();
 		let disposeError: unknown;
 		try {
 			await emitSessionShutdownEvent(this.session.extensionRunner, {
@@ -739,15 +808,24 @@ export class AgentSessionRuntime implements SubagentRuntimeHost {
 				throw disposeError;
 			}
 		} finally {
-			this.releaseSessionLease();
+			if (!this.sessionLeaseReleaseDeferred) this.releaseSessionLease();
 		}
 	}
 
 	async dispose(): Promise<void> {
 		if (!this.disposePromise) {
+			this.disposeStarted = true;
 			this.disposePromise = this.disposeOnce();
 		}
-		await this.disposePromise;
+		const disposePromise = this.disposePromise;
+		try {
+			await disposePromise;
+		} catch (error) {
+			if (this.disposePromise === disposePromise) {
+				this.disposePromise = undefined;
+			}
+			throw error;
+		}
 	}
 }
 

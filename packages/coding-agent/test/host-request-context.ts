@@ -1,39 +1,73 @@
 import {
 	createHostRequestHandler,
 	type HostRequestContext,
-	type HostRequestHandlerImplementation,
+	type HostRequestHandler,
+	KernelManager,
 } from "../src/core/kernel/index.js";
 
-let nextSyntheticHostRequestId = 0;
+/** Raw implementations retained per fixture so tests can call them without dispatcher authority. */
+const testHostHandlerImplementations = new WeakMap<HostRequestHandler, HostRequestHandler>();
 
-/** Create a distinct, current dispatcher context for direct host-handler tests. */
-export function createSyntheticHostRequestContext(): HostRequestContext {
-	const requestNumber = ++nextSyntheticHostRequestId;
-	const controller = new AbortController();
-	return {
-		requestId: `test-host-request-${requestNumber}`,
-		generation: requestNumber,
-		signal: controller.signal,
-		isCurrent: () => !controller.signal.aborted,
-	};
-}
-
-/** Invoke a production-shaped handler with a synthetic dispatcher context. */
-export function invokeHostRequest(
-	handler: HostRequestHandlerImplementation,
+/**
+ * Calls a raw test fixture with synthetic context. This deliberately bypasses the
+ * production wrapper and never registers context identity with production authority.
+ */
+export async function invokeHostRequestHandlerForTest(
+	handler: HostRequestHandler,
 	payload: Record<string, unknown>,
 ): Promise<Record<string, unknown>> {
-	return handler(payload, createSyntheticHostRequestContext());
+	const implementation = testHostHandlerImplementations.get(handler);
+	if (!implementation) {
+		throw new Error("host request handler has no test-local raw implementation");
+	}
+	const controller = new AbortController();
+	const context: HostRequestContext = { signal: controller.signal };
+	try {
+		return await implementation(payload, context);
+	} finally {
+		controller.abort();
+	}
 }
 
-/** Build staged context-aware fixture handlers through the production factory. */
+/**
+ * Exercises a production capability only through the KernelManager's private
+ * dispatcher, preserving its authority and revocation boundary in integration tests.
+ */
+export async function invokeHostRequestThroughKernelForTest(
+	handler: HostRequestHandler,
+	payload: Record<string, unknown>,
+): Promise<Record<string, unknown>> {
+	const manager = new KernelManager({ cwd: process.cwd(), hostHandlers: { test: handler } });
+	const replies: Record<string, unknown>[] = [];
+	const internals = manager as unknown as {
+		startHostRequestFromComm: (commId: string, data: unknown) => void;
+		sendCommMessage: (commId: string, data: Record<string, unknown>) => Promise<void>;
+		inFlightHostRequests: Set<Promise<void>>;
+	};
+	internals.sendCommMessage = async (_commId, data) => {
+		replies.push(data);
+	};
+	internals.startHostRequestFromComm("test-host-request", { type: "test", ...payload });
+	await Promise.allSettled([...internals.inFlightHostRequests]);
+	const reply = replies[0];
+	if (!reply) throw new Error("test host request did not produce a reply");
+	if (reply.status === "error") throw new Error(String(reply.error));
+	const { status: _status, ...result } = reply;
+	return result;
+}
+
+/** Build factory-minted handlers for test fixtures while retaining raw implementations locally. */
 export function createTestHostHandlers<
 	T extends Record<
 		string,
 		(payload: Record<string, unknown>, context: HostRequestContext) => Promise<Record<string, unknown>>
 	>,
->(handlers: T): Record<keyof T, HostRequestHandlerImplementation> {
+>(handlers: T): Record<keyof T, HostRequestHandler> {
 	return Object.fromEntries(
-		Object.entries(handlers).map(([type, handler]) => [type, createHostRequestHandler(handler)]),
-	) as unknown as Record<keyof T, HostRequestHandlerImplementation>;
+		Object.entries(handlers).map(([type, implementation]) => {
+			const handler = createHostRequestHandler(implementation);
+			testHostHandlerImplementations.set(handler, implementation);
+			return [type, handler];
+		}),
+	) as unknown as Record<keyof T, HostRequestHandler>;
 }

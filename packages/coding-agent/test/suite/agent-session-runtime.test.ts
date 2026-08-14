@@ -35,6 +35,19 @@ type RuntimeSubagentMapAccess = {
 	subagentRuntimes: Map<string, AgentSessionRuntime>;
 };
 
+type RuntimeSessionLeaseAccess = {
+	_sessionLease?: { release(): void };
+};
+
+type StrictDeletionAuthority = {
+	childId: string;
+	sessionDir: string;
+	sessionFile: string;
+	sessionId: string;
+	generation: number;
+	assertCurrent: () => void;
+};
+
 describe("AgentSessionRuntime characterization", () => {
 	const cleanups: Array<() => Promise<void> | void> = [];
 
@@ -157,6 +170,7 @@ describe("AgentSessionRuntime characterization", () => {
 				},
 			},
 			setSubagentRuntimeHost: vi.fn(),
+			beginClosing: vi.fn(),
 			dispose: disposeSession,
 			disposeAsync: disposeSession,
 		} as unknown as AgentSession;
@@ -255,22 +269,67 @@ describe("AgentSessionRuntime characterization", () => {
 		expect(beforeInvalidate).toHaveBeenCalledTimes(1);
 	});
 
-	it("does not replay shutdown events when runtime disposal throws", async () => {
+	it("deduplicates concurrent disposal attempts and retries after rejection", async () => {
 		let shutdownCount = 0;
 		const { runtime, disposeSession } = createRuntimeWithFakeSession({
 			onShutdown: () => {
 				shutdownCount += 1;
 			},
 		});
+		let invalidateCount = 0;
 		runtime.setBeforeSessionInvalidate(() => {
-			throw new Error("invalidate failed");
+			invalidateCount += 1;
+			if (invalidateCount === 1) throw new Error("invalidate failed");
 		});
 
-		await expect(runtime.dispose()).rejects.toThrow("invalidate failed");
-		await expect(runtime.dispose()).rejects.toThrow("invalidate failed");
+		const firstAttempt = runtime.dispose();
+		await expect(Promise.all([firstAttempt, runtime.dispose()])).rejects.toThrow("invalidate failed");
+		await expect(runtime.dispose()).resolves.toBeUndefined();
+		await runtime.dispose();
 
-		expect(shutdownCount).toBe(1);
-		expect(disposeSession).toHaveBeenCalledTimes(1);
+		expect(shutdownCount).toBe(2);
+		expect(disposeSession).toHaveBeenCalledTimes(2);
+	});
+
+	it("defers lease release when the daemon claims before direct disposal", async () => {
+		const { runtime } = createRuntimeWithFakeSession();
+		const release = vi.fn();
+		let finishShutdown: () => void;
+		const shutdown = new Promise<void>((resolve) => {
+			finishShutdown = resolve;
+		});
+		(runtime as unknown as RuntimeSessionLeaseAccess)._sessionLease = { release };
+		(runtime.session.extensionRunner as unknown as { emit(): Promise<void> }).emit = async () => shutdown;
+
+		expect(runtime.claimSessionLeaseReleaseForDaemon()).toBe(true);
+		const directDispose = runtime.dispose();
+		await vi.waitFor(() => expect(release).not.toHaveBeenCalled());
+		finishShutdown!();
+		await directDispose;
+		expect(release).not.toHaveBeenCalled();
+
+		runtime.releaseSessionLease();
+		runtime.releaseSessionLease();
+		expect(release).toHaveBeenCalledOnce();
+	});
+
+	it("fails closed when direct disposal starts before a daemon lease claim", async () => {
+		const { runtime } = createRuntimeWithFakeSession();
+		const release = vi.fn();
+		let finishShutdown: () => void;
+		const shutdown = new Promise<void>((resolve) => {
+			finishShutdown = resolve;
+		});
+		(runtime as unknown as RuntimeSessionLeaseAccess)._sessionLease = { release };
+		(runtime.session.extensionRunner as unknown as { emit(): Promise<void> }).emit = async () => shutdown;
+
+		const directDispose = runtime.dispose();
+		expect(runtime.claimSessionLeaseReleaseForDaemon()).toBe(false);
+		expect(release).not.toHaveBeenCalled();
+		finishShutdown!();
+		await directDispose;
+
+		expect(release).toHaveBeenCalledOnce();
 	});
 
 	it("continues disposing tracked subagents after one child dispose fails", async () => {
@@ -291,8 +350,8 @@ describe("AgentSessionRuntime characterization", () => {
 		expect(secondDispose).toHaveBeenCalledTimes(1);
 	});
 
-	it("deletes exact and replaced in-process RLM child runtimes and retained sessions", async () => {
-		const { runtime } = await createRuntimeForTest(() => {});
+	it("deletes exact inline runtimes and fences stale or unowned retained sessions", async () => {
+		const { runtime, tempDir } = await createRuntimeForTest(() => {});
 		const childSession = {} as AgentSession;
 		const disposeRuntime = vi.fn(async () => {});
 		const childRuntime = { session: childSession, dispose: disposeRuntime } as unknown as AgentSessionRuntime;
@@ -309,21 +368,129 @@ describe("AgentSessionRuntime characterization", () => {
 		const replacedRuntime = {
 			session: currentSession,
 			dispose: disposeReplacedRuntime,
+			metadata: { rlmChildId: "replaced-child", sessionDir: join(tempDir, "current-incarnation") },
 		} as unknown as AgentSessionRuntime;
 		const disposeStaleSession = vi.fn(async () => {});
-		const staleSession = { disposeAsync: disposeStaleSession } as unknown as AgentSession;
+		const staleSessionDir = join(tempDir, "stale-incarnation");
+		const staleSessionFile = join(staleSessionDir, "stale.jsonl");
+		const staleSession = {
+			sessionFile: staleSessionFile,
+			sessionId: "stale-session",
+			disposeAsync: disposeStaleSession,
+		} as unknown as AgentSession;
 		runtimeWithSubagents.subagentRuntimes.set("replaced-child", replacedRuntime);
 
-		await runtime.deleteRlmSubagentRuntime("replaced-child", staleSession);
-
-		expect(disposeReplacedRuntime).toHaveBeenCalledOnce();
+		await expect(runtime.deleteRlmSubagentRuntime("replaced-child", staleSession)).rejects.toThrow(
+			"RLM subagent deletion does not match runtime incarnation",
+		);
+		expect(disposeStaleSession).not.toHaveBeenCalled();
+		const staleAuthority: StrictDeletionAuthority = {
+			childId: "replaced-child",
+			sessionDir: staleSessionDir,
+			sessionFile: staleSessionFile,
+			sessionId: staleSession.sessionId,
+			generation: 1,
+			assertCurrent: vi.fn(),
+		};
+		await expect(runtime.deleteRlmSubagentRuntime("replaced-child", staleSession, staleAuthority)).resolves.toEqual({
+			deletionDurability: "stale",
+		});
 		expect(disposeStaleSession).toHaveBeenCalledOnce();
-		expect(runtimeWithSubagents.subagentRuntimes.has("replaced-child")).toBe(false);
+		expect(disposeReplacedRuntime).not.toHaveBeenCalled();
+		expect(runtimeWithSubagents.subagentRuntimes.get("replaced-child")).toBe(replacedRuntime);
 
 		const disposeRetained = vi.fn(async () => {});
 		const retainedSession = { disposeAsync: disposeRetained } as unknown as AgentSession;
-		await runtime.deleteRlmSubagentRuntime("retained-child", retainedSession);
-		expect(disposeRetained).toHaveBeenCalledOnce();
+		await expect(runtime.deleteRlmSubagentRuntime("retained-child", retainedSession)).rejects.toThrow(
+			"RLM subagent runtime incarnation is no longer resident",
+		);
+		expect(disposeRetained).not.toHaveBeenCalled();
+	});
+
+	it("rejects stale inline deletion authority for a recycled child id without mutating the current runtime", async () => {
+		const { runtime, tempDir } = await createRuntimeForTest(() => {});
+		const oldSessionDir = join(tempDir, "old-incarnation");
+		const oldSession = {
+			sessionFile: join(oldSessionDir, "old.jsonl"),
+			sessionId: "old-session",
+			disposeAsync: vi.fn(async () => {}),
+		} as unknown as AgentSession;
+		const currentSession = {} as AgentSession;
+		const disposeCurrent = vi.fn(async () => {});
+		const currentRuntime = {
+			session: currentSession,
+			dispose: disposeCurrent,
+			metadata: { rlmChildId: "recycled-child", sessionDir: join(tempDir, "current-incarnation") },
+		} as unknown as AgentSessionRuntime;
+		const runtimeWithSubagents = runtime as unknown as RuntimeSubagentMapAccess;
+		runtimeWithSubagents.subagentRuntimes.set("recycled-child", currentRuntime);
+		const authority: StrictDeletionAuthority = {
+			childId: "recycled-child",
+			sessionDir: oldSessionDir,
+			sessionFile: join(oldSessionDir, "wrong.jsonl"),
+			sessionId: oldSession.sessionId,
+			generation: 1,
+			assertCurrent: vi.fn(),
+		};
+
+		await expect(runtime.deleteRlmSubagentRuntime("recycled-child", oldSession, authority)).rejects.toThrow(
+			"RLM subagent deletion does not match runtime incarnation",
+		);
+
+		expect(authority.assertCurrent).toHaveBeenCalledTimes(2);
+		expect(disposeCurrent).not.toHaveBeenCalled();
+		expect(oldSession.disposeAsync).not.toHaveBeenCalled();
+		expect(runtimeWithSubagents.subagentRuntimes.get("recycled-child")).toBe(currentRuntime);
+	});
+
+	it("deletes an inline runtime only when its authority matches the current incarnation", async () => {
+		const { runtime, tempDir } = await createRuntimeForTest(() => {});
+		const sessionDir = join(tempDir, "matching-incarnation");
+		const childSession = {
+			sessionFile: join(sessionDir, "child.jsonl"),
+			sessionId: "matching-session",
+		} as AgentSession;
+		const disposeChild = vi
+			.fn<() => Promise<void>>()
+			.mockRejectedValueOnce(new Error("inline close failed once"))
+			.mockResolvedValueOnce(undefined);
+		const childRuntime = {
+			session: childSession,
+			dispose: disposeChild,
+			metadata: { rlmChildId: "matching-child", sessionDir },
+		} as unknown as AgentSessionRuntime;
+		const runtimeWithSubagents = runtime as unknown as RuntimeSubagentMapAccess;
+		runtimeWithSubagents.subagentRuntimes.set("matching-child", childRuntime);
+		const incompleteAuthority = {
+			childId: "matching-child",
+			sessionDir,
+			generation: 1,
+			assertCurrent: vi.fn(),
+		};
+		await expect(
+			runtime.deleteRlmSubagentRuntime("matching-child", childSession, incompleteAuthority),
+		).rejects.toThrow("RLM subagent deletion authority does not match runtime incarnation");
+		expect(disposeChild).not.toHaveBeenCalled();
+		expect(runtimeWithSubagents.subagentRuntimes.get("matching-child")).toBe(childRuntime);
+
+		const authority: StrictDeletionAuthority = {
+			childId: "matching-child",
+			sessionDir,
+			sessionFile: childSession.sessionFile!,
+			sessionId: childSession.sessionId,
+			generation: 2,
+			assertCurrent: vi.fn(),
+		};
+		await expect(runtime.deleteRlmSubagentRuntime("matching-child", childSession, authority)).rejects.toThrow(
+			"inline close failed once",
+		);
+		expect(runtimeWithSubagents.subagentRuntimes.get("matching-child")).toBe(childRuntime);
+
+		await runtime.deleteRlmSubagentRuntime("matching-child", childSession, authority);
+
+		expect(authority.assertCurrent).toHaveBeenCalledTimes(4);
+		expect(disposeChild).toHaveBeenCalledTimes(2);
+		expect(runtimeWithSubagents.subagentRuntimes.has("matching-child")).toBe(false);
 	});
 
 	it("publishes in-process RLM sessions before create resolves and rejects cancelled startup", async () => {
@@ -387,7 +554,7 @@ describe("AgentSessionRuntime characterization", () => {
 		await runtime.session.runRlmChild("fail after startup");
 
 		await vi.waitFor(() => expect(deleteRlmSubagentRuntime).toHaveBeenCalledOnce());
-		expect(runtime.listSubagentRuntimes()).toEqual([]);
+		await vi.waitFor(() => expect(runtime.listSubagentRuntimes()).toEqual([]));
 	});
 
 	it("plumbs the parent agent identity into runtime-created child prompts", async () => {
@@ -422,7 +589,7 @@ describe("AgentSessionRuntime characterization", () => {
 			createRlmSubagentRuntime: async () => {
 				throw new Error("unexpected child creation");
 			},
-			deleteRlmSubagentRuntime: async () => {},
+			deleteRlmSubagentRuntime: async () => ({ deletionDurability: "absent" as const }),
 			disposeRlmSubagentRuntimes,
 		};
 		const { runtime } = await createRuntimeForTest(() => {});

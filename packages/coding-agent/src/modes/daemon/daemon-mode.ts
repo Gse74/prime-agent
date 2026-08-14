@@ -100,7 +100,13 @@ import {
 } from "../../core/cron-jobs.js";
 import { ORPHAN_PROCESS_JOURNAL_ENV } from "../../core/orphan-process-journal.js";
 import { PromptAdmissionCancelledError, waitForPromptAdmission } from "../../core/prompt-admission.js";
-import type { CreateRlmSubagentRuntimeOptions, SubagentRuntimeHost } from "../../core/rlm-runtime.js";
+import {
+	type CreateRlmSubagentRuntimeOptions,
+	type RlmSubagentDeletionAuthority,
+	type RlmSubagentDeletionDurability,
+	RlmSubagentHostDeletionError,
+	type SubagentRuntimeHost,
+} from "../../core/rlm-runtime.js";
 import {
 	canPassivateSession,
 	type IdleEvictionMinutes,
@@ -338,6 +344,8 @@ const DAEMON_CLIENT_CAPABILITY_SET: ReadonlySet<string> = new Set(DAEMON_SUPPORT
 const CLIENT_CATCHUP_RETRY_MS = 250;
 const UPDATE_RESTART_ABORT_BASH_TIMEOUT_MS = 5000;
 const SUPERVISOR_FENCE_POLL_MS = 250;
+const TOMBSTONED_CLOSE_RETRY_BASE_MS = 250;
+const TOMBSTONED_CLOSE_RETRY_MAX_MS = 30_000;
 const UPDATE_RESTART_MARKER =
 	"<prime_agent_update_interrupted>\n" +
 	"Prime Agent was updated and intentionally interrupted this session. Continue from the saved transcript and restored tool/kernel state. Any running model, tool, bash, or child-agent work may have been partially completed.\n" +
@@ -381,6 +389,8 @@ interface PersistedRlmSubagentRegistryEntry {
 	sessionName: string;
 	sessionDir: string;
 	sessionFile: string;
+	/** Exact saved-session incarnation; paths and directories may be recycled. */
+	sessionId: string;
 	parentSessionId: string;
 	parentSessionFile?: string;
 	rlmDepth?: number;
@@ -394,6 +404,11 @@ interface PersistedRlmSubagentRegistryEntry {
 	updatedAt: string;
 }
 
+/** A pre-session-id registry row is only usable to upgrade an exact resident. */
+type DeletionRlmSubagentRegistryEntry = Omit<PersistedRlmSubagentRegistryEntry, "sessionId"> & {
+	sessionId?: string;
+};
+
 type PassiveRlmRoot =
 	| { rootParentState: ActiveSessionState; rootInfo?: never }
 	| { rootParentState?: never; rootInfo: SessionInfo };
@@ -404,8 +419,25 @@ type PassiveRlmSubagent = PassiveRlmRoot & {
 	chain: PersistedRlmSubagentRegistryEntry[];
 };
 
+type AgentFamilyCatalogSource = "saved" | "passive" | "resident" | "remote";
+
+/**
+ * The public catalog has to retain a usable depth for legacy callers, while
+ * authorization must distinguish a persisted claim from a depth inferred by a
+ * legacy reader. These claim fields are deliberately private to catalog
+ * construction and never escape into agent-messages' public roster.
+ */
+type AgentFamilyCatalogCandidate = AgentFamilyCatalogEntry & {
+	source: AgentFamilyCatalogSource;
+	depthClaim?: number;
+	parentSessionIdClaim?: string;
+	parentSessionPathClaim?: string;
+};
+
 class RuntimeOpenCancelledError extends Error {}
 class BoundSessionUnavailableError extends Error {}
+
+class PrivateSessionUnavailableError extends BoundSessionUnavailableError {}
 
 export async function runDaemonMode(options: DaemonModeOptions): Promise<never> {
 	const socketPath = options.socketPath ?? defaultDaemonSocketPath();
@@ -421,6 +453,16 @@ export function isTerminalRemoteAgentMessageError(error: unknown): error is Erro
 			error.message.startsWith("Ambiguous") ||
 			error.message === AGENT_FAMILY_REACH_ERROR)
 	);
+}
+
+interface FailedTombstonedRlmClose {
+	readonly state: ActiveSessionState;
+	readonly parentActiveSessionId: string;
+	readonly childId: string;
+	cleanup?: Promise<void>;
+	error?: unknown;
+	retryAttempt: number;
+	retryTimer?: ReturnType<typeof setTimeout>;
 }
 
 export class AgentDaemon {
@@ -465,6 +507,7 @@ export class AgentDaemon {
 			reasonUpgrade?: Promise<void>;
 		}
 	>();
+	private readonly failedTombstonedRlmCloses = new Map<string, FailedTombstonedRlmClose>();
 	private readonly sideQuestionRuns = new Map<
 		string,
 		{
@@ -921,6 +964,7 @@ export class AgentDaemon {
 			sessionName: string;
 			sessionDir: string;
 			sessionFile: string;
+			sessionId: string;
 			rlmDepth: number;
 			rlmMaxDepth: number;
 			rlmParentNodeId?: string;
@@ -938,6 +982,7 @@ export class AgentDaemon {
 			sessionName: input.sessionName,
 			sessionDir: input.sessionDir,
 			sessionFile: input.sessionFile,
+			sessionId: input.sessionId,
 			parentSessionId: parentSession.sessionId,
 			...(parentSession.sessionFile ? { parentSessionFile: parentSession.sessionFile } : {}),
 			rlmDepth: input.rlmDepth,
@@ -952,22 +997,149 @@ export class AgentDaemon {
 		});
 	}
 
-	private async recordRlmSubagentDeletion(parentState: ActiveSessionState, childId: string): Promise<void> {
-		const latest = (await this.readLatestRlmSubagentRegistry(parentState, true)).find(
-			(entry) => entry.childId === childId,
-		);
-		if (!latest || latest.status === "deleted") {
-			return;
+	/**
+	 * Strictly read the registry when absence would authorize destructive cleanup.
+	 * Passive discovery may skip a corrupt historical line, but deletion must not
+	 * mistake that ambiguity for proof that a child was never recorded. A row
+	 * written before session ids existed is retained only for an exact resident
+	 * session to upgrade; it is never evidence for passive cleanup.
+	 */
+	private async readCompleteRlmSubagentRegistryForDeletion(
+		parentState: ActiveSessionState,
+		allowLegacyRows = true,
+	): Promise<DeletionRlmSubagentRegistryEntry[] | undefined> {
+		const path = this.rlmSubagentRegistryPath(parentState.runtime.session);
+		if (!path) return undefined;
+		let lines: string[];
+		try {
+			lines = (await readFile(path, "utf8")).split(/\r?\n/);
+		} catch (error) {
+			if ((error as NodeJS.ErrnoException).code === "ENOENT") return [];
+			this.log(
+				`failed to read RLM subagent registry for deletion: ${error instanceof Error ? error.message : String(error)}`,
+			);
+			return undefined;
 		}
+		const latest = new Map<string, DeletionRlmSubagentRegistryEntry>();
+		for (const line of lines) {
+			const trimmed = line.trim();
+			if (!trimmed) continue;
+			try {
+				const entry = JSON.parse(trimmed) as Partial<DeletionRlmSubagentRegistryEntry>;
+				const validIsoTimestamp =
+					typeof entry.updatedAt === "string" &&
+					Number.isFinite(Date.parse(entry.updatedAt)) &&
+					new Date(Date.parse(entry.updatedAt)).toISOString() === entry.updatedAt;
+				const validModel =
+					entry.model === undefined ||
+					(typeof entry.model === "object" &&
+						entry.model !== null &&
+						!Array.isArray(entry.model) &&
+						typeof entry.model.provider === "string" &&
+						typeof entry.model.modelId === "string");
+				if (
+					entry.type !== "rlm_subagent" ||
+					typeof entry.childId !== "string" ||
+					typeof entry.sessionName !== "string" ||
+					typeof entry.sessionDir !== "string" ||
+					typeof entry.sessionFile !== "string" ||
+					(!allowLegacyRows && entry.sessionId === undefined) ||
+					(entry.sessionId !== undefined &&
+						(typeof entry.sessionId !== "string" || entry.sessionId.length === 0)) ||
+					typeof entry.parentSessionId !== "string" ||
+					entry.parentSessionId.length === 0 ||
+					(entry.parentSessionFile !== undefined && typeof entry.parentSessionFile !== "string") ||
+					(entry.rlmParentNodeId !== undefined && typeof entry.rlmParentNodeId !== "string") ||
+					(entry.prompt !== undefined && typeof entry.prompt !== "string") ||
+					(entry.spawnCode !== undefined && typeof entry.spawnCode !== "string") ||
+					!validModel ||
+					(entry.status !== "running" && entry.status !== "completed" && entry.status !== "deleted") ||
+					typeof entry.createdAt !== "number" ||
+					!Number.isSafeInteger(entry.createdAt) ||
+					entry.createdAt < 0 ||
+					!validIsoTimestamp ||
+					(entry.rlmDepth !== undefined && (!Number.isSafeInteger(entry.rlmDepth) || entry.rlmDepth < 0)) ||
+					(entry.rlmMaxDepth !== undefined && (!Number.isSafeInteger(entry.rlmMaxDepth) || entry.rlmMaxDepth < 0))
+				) {
+					return undefined;
+				}
+				latest.set(entry.childId, entry as DeletionRlmSubagentRegistryEntry);
+			} catch {
+				return undefined;
+			}
+		}
+		return [...latest.values()];
+	}
+
+	private async recordRlmSubagentDeletion(
+		parentState: ActiveSessionState,
+		childId: string,
+		authority?: RlmSubagentDeletionAuthority,
+		residentSession?: AgentSession,
+	): Promise<RlmSubagentDeletionDurability> {
+		const latest = await this.readCompleteRlmSubagentRegistryForDeletion(parentState);
+		// This check follows the registry read even when this compatible resident
+		// path has no coordinator authority.
+		authority?.assertCurrent();
+		if (!latest) return "unknown";
+		if (
+			authority &&
+			(authority.childId !== childId ||
+				typeof authority.sessionDir !== "string" ||
+				typeof authority.sessionFile !== "string" ||
+				authority.sessionFile.length === 0 ||
+				typeof authority.sessionId !== "string" ||
+				authority.sessionId.length === 0)
+		) {
+			authority.assertCurrent();
+			return "unknown";
+		}
+		const entry = latest.find((candidate) => candidate.childId === childId);
+		if (!entry) {
+			authority?.assertCurrent();
+			return "absent";
+		}
+		// Validate the saved-session header after the asynchronous registry read
+		// before any append can be considered. This fences authority-free resident
+		// cleanup just as strictly as coordinator-owned cleanup.
+		const info = await readSessionInfo(entry.sessionFile);
+		authority?.assertCurrent();
+		if (!info) return "unknown";
+		const residentMatchesHeader =
+			residentSession !== undefined &&
+			residentSession.sessionFile === entry.sessionFile &&
+			residentSession.sessionId === info.id &&
+			(entry.sessionId === undefined || entry.sessionId === info.id);
+		const authorityMatchesEntry =
+			authority !== undefined &&
+			authority.childId === entry.childId &&
+			authority.sessionDir === entry.sessionDir &&
+			authority.sessionFile === entry.sessionFile &&
+			authority.sessionId === entry.sessionId &&
+			info.id === entry.sessionId;
+		const legacyResidentUpgrade = entry.sessionId === undefined && authority === undefined && residentMatchesHeader;
+		if (!authorityMatchesEntry && !(authority === undefined && residentMatchesHeader)) return "unknown";
+		if (entry.sessionId === undefined && !legacyResidentUpgrade) return "unknown";
+		if (entry.status === "deleted" && !legacyResidentUpgrade) {
+			authority?.assertCurrent();
+			return "tombstoned";
+		}
+		// A legacy deleted row also crosses the append boundary once to persist
+		// the exact resident identity; subsequent retries observe the modern row.
+		// The header and authority are both checked immediately before the
+		// synchronous append/fsync boundary. Once append starts, finish it.
+		authority?.assertCurrent();
 		if (
 			!this.appendRlmSubagentRegistryEntry(parentState, {
-				...latest,
+				...entry,
+				sessionId: entry.sessionId ?? info.id,
 				status: "deleted",
 				updatedAt: new Date().toISOString(),
 			})
 		) {
-			throw new Error(`Failed to persist deletion for RLM subagent ${childId}`);
+			return "unknown";
 		}
+		return "tombstoned";
 	}
 
 	private readLatestRlmSubagentRegistry(
@@ -1014,6 +1186,8 @@ export class AgentDaemon {
 					typeof entry.sessionName !== "string" ||
 					typeof entry.sessionDir !== "string" ||
 					typeof entry.sessionFile !== "string" ||
+					typeof entry.sessionId !== "string" ||
+					entry.sessionId.length === 0 ||
 					(entry.status !== "running" && entry.status !== "completed" && entry.status !== "deleted") ||
 					(entry.rlmDepth !== undefined && (!Number.isSafeInteger(entry.rlmDepth) || entry.rlmDepth < 0)) ||
 					(entry.rlmMaxDepth !== undefined && (!Number.isSafeInteger(entry.rlmMaxDepth) || entry.rlmMaxDepth < 0))
@@ -1055,7 +1229,8 @@ export class AgentDaemon {
 				if (entry.status === "deleted" || visited.has(sessionKey)) continue;
 				visited.add(sessionKey);
 				const info = await readSessionInfo(entry.sessionFile);
-				if (!info) continue;
+				// A path is recyclable; passive authority belongs only to this saved header.
+				if (!info || info.id !== entry.sessionId) continue;
 				// A resident child walks its own registry as an outer root below. Avoid
 				// both duplicate rows and attributing its descendants to an ancestor.
 				if (!includeResident && this.findSessionBySessionFile(entry.sessionFile)) continue;
@@ -1071,6 +1246,7 @@ export class AgentDaemon {
 		};
 		const residentRootPaths = new Set<string>();
 		for (const parentState of this.sessions.values()) {
+			if (!this.isPublicRlmState(parentState)) continue;
 			const parentFile = parentState.runtime.session.sessionFile;
 			// An in-memory session cannot own a persisted registry.
 			if (!parentFile) continue;
@@ -1109,7 +1285,10 @@ export class AgentDaemon {
 	private async buildRlmChildSnapshotsWithPassiveRlmSubagents(
 		rootState: ActiveSessionState,
 	): Promise<AgentConnectionRlmChildAgentSnapshot[]> {
-		const snapshots = buildRlmChildSnapshots(rootState.activeSessionId, [...this.sessions.values()]);
+		const snapshots = buildRlmChildSnapshots(
+			rootState.activeSessionId,
+			[...this.sessions.values()].filter((state) => this.isPublicRlmState(state)),
+		);
 		const residentParentIds = new Set([
 			rootState.activeSessionId,
 			...snapshots.flatMap((snapshot) => (snapshot.activeSessionId ? [snapshot.activeSessionId] : [])),
@@ -1144,8 +1323,30 @@ export class AgentDaemon {
 		savedSessions: SessionInfo[],
 		scheduledJobs: AgentCronJob[],
 	): Promise<SessionSummary[]> {
-		const passiveByPath = await this.passiveRlmSubagentsByPath(savedSessions);
-		const savedByPath = new Map(savedSessions.map((session) => [resolve(session.path), session]));
+		const privatePaths = new Set(
+			[...this.sessions.values()]
+				.filter((state) => !this.isPublicRlmState(state))
+				.flatMap((state) =>
+					state.runtime.session.sessionFile ? [resolve(state.runtime.session.sessionFile)] : [],
+				),
+		);
+		let removedPrivateDescendant = true;
+		while (removedPrivateDescendant) {
+			removedPrivateDescendant = false;
+			for (const saved of savedSessions) {
+				if (
+					!privatePaths.has(resolve(saved.path)) &&
+					saved.parentSessionPath &&
+					privatePaths.has(resolve(saved.parentSessionPath))
+				) {
+					privatePaths.add(resolve(saved.path));
+					removedPrivateDescendant = true;
+				}
+			}
+		}
+		const publicSavedSessions = savedSessions.filter((session) => !privatePaths.has(resolve(session.path)));
+		const passiveByPath = await this.passiveRlmSubagentsByPath(publicSavedSessions);
+		const savedByPath = new Map(publicSavedSessions.map((session) => [resolve(session.path), session]));
 		for (const [path, passive] of passiveByPath) {
 			savedByPath.set(path, passive.info);
 		}
@@ -1876,10 +2077,16 @@ export class AgentDaemon {
 		return job;
 	}
 
-	private listHeartbeats(): AgentConnectionHeartbeat[] {
+	private listHeartbeats(activeSessionId?: string): AgentConnectionHeartbeat[] {
 		return this.cronStore
 			.list()
-			.filter((job) => isHeartbeatCronJob(job) && (job.status === "active" || job.status === "paused"))
+			.filter(
+				(job) =>
+					isHeartbeatCronJob(job) &&
+					(job.status === "active" || job.status === "paused") &&
+					(!activeSessionId || job.activeSessionId === activeSessionId) &&
+					this.isPublicCronJob(job),
+			)
 			.map((job) => {
 				const state = this.sessions.get(job.activeSessionId);
 				const summary = state ? summaryForActiveSession(state) : undefined;
@@ -2116,7 +2323,7 @@ export class AgentDaemon {
 		state: ActiveSessionState,
 		requirePersistedJob: boolean,
 	): boolean {
-		if (this.sessions.get(state.activeSessionId) !== state || this.closingSessions.has(state.activeSessionId)) {
+		if (this.sessions.get(state.activeSessionId) !== state || !this.isPublicRlmState(state)) {
 			return false;
 		}
 		if (!requirePersistedJob) {
@@ -2131,6 +2338,12 @@ export class AgentDaemon {
 			sessionFile !== undefined &&
 			resolve(current.sessionFile) === resolve(sessionFile)
 		);
+	}
+
+	private isPublicCronJob(job: AgentCronJob): boolean {
+		const state =
+			this.sessions.get(job.activeSessionId) ?? this.failedTombstonedRlmCloses.get(job.activeSessionId)?.state;
+		return state === undefined || this.isPublicRlmState(state);
 	}
 
 	private findSessionBySessionFile(sessionFile: string | undefined): ActiveSessionState | undefined {
@@ -2158,8 +2371,8 @@ export class AgentDaemon {
 		if (this.bindingSessions.has(state.activeSessionId)) {
 			throw new BoundSessionUnavailableError(`Active session ${state.activeSessionId} is still initializing`);
 		}
-		if (this.closingSessions.has(state.activeSessionId)) {
-			throw new BoundSessionUnavailableError(`Active session ${state.activeSessionId} is closing`);
+		if (this.closingSessions.has(state.activeSessionId) || this.isQuarantinedRlmState(state)) {
+			throw new PrivateSessionUnavailableError(`Active session ${state.activeSessionId} is unavailable`);
 		}
 		return state;
 	}
@@ -2169,6 +2382,7 @@ export class AgentDaemon {
 		try {
 			return this.getBoundSessionState(id);
 		} catch (error) {
+			if (error instanceof PrivateSessionUnavailableError) throw error;
 			if (error instanceof BoundSessionUnavailableError) {
 				return this.waitForHydratingChild(this.getSessionState(id), id);
 			}
@@ -2190,6 +2404,7 @@ export class AgentDaemon {
 		try {
 			return this.getBoundSessionState(id);
 		} catch (error) {
+			if (error instanceof PrivateSessionUnavailableError) throw error;
 			if (error instanceof BoundSessionUnavailableError) {
 				return this.waitForHydratingChild(this.getSessionState(id), id);
 			}
@@ -2228,6 +2443,7 @@ export class AgentDaemon {
 					sessionName: session.sessionName ?? childId,
 					sessionDir: metadata.sessionDir ?? dirname(state.runtime.session.sessionFile),
 					sessionFile: state.runtime.session.sessionFile,
+					sessionId: session.sessionId,
 					rlmDepth: session.rlmDepth,
 					rlmMaxDepth: session.rlmMaxDepth,
 					rlmParentNodeId: metadata.rlmParentNodeId,
@@ -2238,58 +2454,171 @@ export class AgentDaemon {
 					createdAt: metadata.createdAt,
 				});
 			},
-			releaseRlmSubagentRuntime: async (runtime, options, status) => {
-				// Persist the deletion boundary first, but never let a registry failure
-				// strand the cancelled child as a stale resident session.
-				let deletionError: unknown;
-				if (status === "cancelled") {
-					try {
-						await this.recordRlmSubagentDeletion(parentState, options.id);
-					} catch (error) {
-						deletionError = error;
-					}
-				}
-				const state = [...this.sessions.values()].find(
-					(candidate) =>
-						candidate.runtime.metadata.kind === "subagent" &&
-						candidate.runtime.metadata.parentActiveSessionId === parentState.activeSessionId &&
-						candidate.runtime.metadata.rlmChildId === options.id &&
-						candidate.runtime.session === runtime.session,
-				);
-				if (state) {
-					await this.closeSession(state, status === "cancelled" ? "killed" : "completed");
-				} else {
-					await runtime.session.disposeAsync();
-				}
-				if (deletionError !== undefined) throw deletionError;
-			},
-			deleteRlmSubagentRuntime: async (childId, session) => {
-				const state = [...this.sessions.values()].find(
-					(candidate) =>
-						candidate.runtime.metadata.kind === "subagent" &&
-						candidate.runtime.metadata.parentActiveSessionId === parentState.activeSessionId &&
-						candidate.runtime.metadata.rlmChildId === childId,
-				);
-				const persisted = (await this.readLatestRlmSubagentRegistry(parentState, true)).find(
-					(entry) => entry.childId === childId,
-				);
-				const childSessionFile = persisted?.sessionFile ?? state?.runtime.session.sessionFile;
-				// Persist the deletion boundary before tearing down the runtime. As with a
-				// resident child, deletion keeps its transcript and artifact tree on disk.
-				await this.recordRlmSubagentDeletion(parentState, childId);
-				const staleSession = state && session && state.runtime.session !== session ? session : undefined;
+			releaseRlmSubagentRuntime: async (runtime, options, status, authority) => {
 				try {
-					if (state) {
-						await this.closeSession(state, "killed", false);
-					} else {
-						await session?.disposeAsync();
+					// Resolve the exact resident incarnation before any tombstone append. An
+					// older finalizer can share both child id and directory with its
+					// replacement, so neither field is an object-identity fence.
+					const liveState = [...this.sessions.values()].find(
+						(candidate) =>
+							candidate.runtime.metadata.kind === "subagent" &&
+							candidate.runtime.metadata.parentActiveSessionId === parentState.activeSessionId &&
+							candidate.runtime.metadata.rlmChildId === options.id,
+					);
+					// A same-id republish supersedes an older finalizer without giving it
+					// authority over the replacement.
+					if (liveState !== undefined && liveState.runtime.session !== runtime.session) {
+						return { deletionDurability: "stale" };
 					}
-				} finally {
-					await staleSession?.disposeAsync();
+					authority?.assertCurrent();
+					const state =
+						liveState ?? this.findExactRlmState(parentState.activeSessionId, options.id, runtime.session);
+					if (
+						!state ||
+						state.runtime.session !== runtime.session ||
+						state.runtime.metadata.sessionDir !== options.sessionDir ||
+						(authority !== undefined &&
+							(state.runtime.metadata.sessionDir !== authority.sessionDir ||
+								(typeof authority.sessionFile === "string" &&
+									state.runtime.session.sessionFile !== authority.sessionFile) ||
+								(typeof authority.sessionId === "string" &&
+									state.runtime.session.sessionId !== authority.sessionId)))
+					) {
+						throw new Error("RLM subagent release does not match the resident runtime incarnation");
+					}
+
+					let deletionDurability: RlmSubagentDeletionDurability = "unknown";
+					if (status === "cancelled") {
+						deletionDurability = await this.recordRlmSubagentDeletion(
+							parentState,
+							options.id,
+							authority,
+							state.runtime.session,
+						);
+						if (deletionDurability === "unknown") {
+							throw new Error("RLM subagent deletion durability is still unknown");
+						}
+					}
+
+					try {
+						if (deletionDurability === "tombstoned") {
+							this.detachTombstonedClose(parentState, state, options.id);
+							return { deletionDurability };
+						}
+						if (deletionDurability === "absent") authority?.assertCurrent();
+						await this.closeSession(state, status === "cancelled" ? "killed" : "completed");
+					} catch (error) {
+						if (deletionDurability === "tombstoned") {
+							throw new RlmSubagentHostDeletionError("tombstoned", error);
+						}
+						throw error;
+					}
+					return { deletionDurability };
+				} catch (error) {
+					if (error instanceof RlmSubagentHostDeletionError) throw error;
+					throw new RlmSubagentHostDeletionError("precommit", error);
 				}
-				// A killed close can join a passivation close that already skipped killed cleanup.
-				if (childSessionFile) {
-					this.cancelScheduledJobsForSessionFile(childSessionFile);
+			},
+			resolveRlmSubagentDeletion: (childId, authority) =>
+				this.recordRlmSubagentDeletion(parentState, childId, authority),
+			deleteRlmSubagentRuntime: async (childId, session, authority) => {
+				try {
+					const liveState = [...this.sessions.values()].find(
+						(candidate) =>
+							candidate.runtime.metadata.kind === "subagent" &&
+							candidate.runtime.metadata.parentActiveSessionId === parentState.activeSessionId &&
+							candidate.runtime.metadata.rlmChildId === childId,
+					);
+					// A same-id republish supersedes an older deleter without letting it
+					// mutate the replacement's registry, jobs, or lifetime.
+					if (liveState !== undefined && session !== undefined && liveState.runtime.session !== session) {
+						return { deletionDurability: "stale" };
+					}
+					authority?.assertCurrent();
+					const state = liveState ?? this.findExactRlmState(parentState.activeSessionId, childId, session);
+					const persisted = (await this.readLatestRlmSubagentRegistry(parentState, true)).find(
+						(entry) => entry.childId === childId,
+					);
+					// Concrete deletion requires exact authority. An omitted session is valid
+					// only when its persisted row and resident runtime name the same incarnation.
+					const persistedMatchesAuthority =
+						persisted !== undefined &&
+						authority !== undefined &&
+						persisted.sessionDir === authority.sessionDir &&
+						typeof authority.sessionFile === "string" &&
+						persisted.sessionFile === authority.sessionFile &&
+						typeof authority.sessionId === "string" &&
+						persisted.sessionId === authority.sessionId;
+					const residentMatchesAuthority =
+						state !== undefined &&
+						authority !== undefined &&
+						state.runtime.metadata.sessionDir === authority.sessionDir &&
+						typeof authority.sessionFile === "string" &&
+						state.runtime.session.sessionFile === authority.sessionFile &&
+						typeof authority.sessionId === "string" &&
+						state.runtime.session.sessionId === authority.sessionId;
+					const suppliedSessionMatchesPersisted =
+						session === undefined ||
+						(persistedMatchesAuthority &&
+							(typeof authority?.sessionFile !== "string" || session.sessionFile === authority.sessionFile) &&
+							(typeof authority?.sessionId !== "string" || session.sessionId === authority.sessionId));
+					if (
+						(state !== undefined && session !== undefined && state.runtime.session !== session) ||
+						(state !== undefined &&
+							session === undefined &&
+							(!persistedMatchesAuthority || !residentMatchesAuthority)) ||
+						// A complete registry read proving there is no current row is enough
+						// to report a benign absent deletion. Any matching row remains
+						// fail-closed unless its complete incarnation authority matches.
+						(state === undefined &&
+							session === undefined &&
+							persisted !== undefined &&
+							!persistedMatchesAuthority) ||
+						(state === undefined && session !== undefined && !suppliedSessionMatchesPersisted) ||
+						(authority !== undefined &&
+							(state !== undefined ? !residentMatchesAuthority : !persistedMatchesAuthority))
+					) {
+						throw new Error("RLM subagent deletion does not match the resident runtime incarnation");
+					}
+					// A lenient listing may omit malformed historical rows. Absence authorizes
+					// cleanup, so require a complete registry read that also confirms no row.
+					if (state === undefined && persisted === undefined) {
+						const completeRegistry = await this.readCompleteRlmSubagentRegistryForDeletion(parentState, false);
+						authority?.assertCurrent();
+						if (!completeRegistry || completeRegistry.some((entry) => entry.childId === childId)) {
+							throw new Error("RLM subagent deletion registry cannot prove absence");
+						}
+						return { deletionDurability: "absent" };
+					}
+					const childSessionFile = persisted?.sessionFile ?? state?.runtime.session.sessionFile;
+					const deletionDurability = await this.recordRlmSubagentDeletion(
+						parentState,
+						childId,
+						authority,
+						state?.runtime.session,
+					);
+					if (deletionDurability === "unknown") {
+						throw new Error("RLM subagent deletion durability is still unknown");
+					}
+					try {
+						if (deletionDurability === "tombstoned" && state) {
+							this.detachTombstonedClose(parentState, state, childId);
+							if (childSessionFile) this.cancelScheduledJobsForSessionFile(childSessionFile);
+							return { deletionDurability };
+						}
+						if (deletionDurability === "absent") authority?.assertCurrent();
+						if (state) await this.closeSession(state, "killed", false);
+						if (childSessionFile) this.cancelScheduledJobsForSessionFile(childSessionFile);
+					} catch (error) {
+						if (deletionDurability === "tombstoned") {
+							throw new RlmSubagentHostDeletionError("tombstoned", error);
+						}
+						throw error;
+					}
+					return { deletionDurability };
+				} catch (error) {
+					if (error instanceof RlmSubagentHostDeletionError) throw error;
+					throw new RlmSubagentHostDeletionError("precommit", error);
 				}
 			},
 			disposeRlmSubagentRuntimes: async () => {
@@ -2395,6 +2724,7 @@ export class AgentDaemon {
 						sessionName: options.sessionName,
 						sessionDir: options.sessionDir,
 						sessionFile: runtime.session.sessionFile,
+						sessionId: runtime.session.sessionId,
 						rlmDepth: options.rlmDepth,
 						rlmMaxDepth: options.rlmMaxDepth,
 						rlmParentNodeId: options.rlmParentNodeId,
@@ -2682,7 +3012,7 @@ export class AgentDaemon {
 		if (this.sessions.get(state.activeSessionId) !== state || this.bindingSessions.has(state.activeSessionId)) {
 			throw new BoundSessionUnavailableError(`Active session ${state.activeSessionId} did not finish initializing`);
 		}
-		if (this.closingSessions.has(state.activeSessionId)) {
+		if (this.closingSessions.has(state.activeSessionId) || state.runtime.session.isClosing) {
 			throw new BoundSessionUnavailableError(`Active session ${state.activeSessionId} is closing`);
 		}
 		return state;
@@ -2860,18 +3190,30 @@ export class AgentDaemon {
 	}
 
 	private async createAgentObserveListResult(currentState: ActiveSessionState): Promise<AgentObserveListResult> {
+		const catalog = await this.agentFamilyCatalogEntries();
+		this.authoritativeAgentFamilyEntry(currentState, catalog);
 		const agents = this.listTargetableSessionStates(currentState)
-			.filter(
-				(state) =>
-					state.activeSessionId === currentState.activeSessionId ||
-					this.isAgentFamilyReachable(currentState, state),
-			)
-			.map((state) => this.createAgentObserveSummary(state, currentState));
+			.filter((state) => {
+				if (state.activeSessionId === currentState.activeSessionId) return true;
+				try {
+					assertAgentFamilyReach(
+						this.authoritativeAgentFamilyEntry(currentState, catalog),
+						this.authoritativeAgentFamilyEntry(state, catalog),
+						catalog,
+					);
+					return true;
+				} catch (error) {
+					if (error instanceof Error && error.message === AGENT_FAMILY_REACH_ERROR) return false;
+					throw error;
+				}
+			})
+			.map((state) => this.createAgentObserveSummary(state, currentState, catalog));
 		const residentIds = new Set(agents.map((agent) => agent.activeSessionId));
 		for (const passive of await this.listPassiveRlmSubagents()) {
 			if (residentIds.has(passive.info.id)) continue;
 			try {
-				assertAgentFamilyReach(this.agentFamilyEntry(currentState), this.passiveAgentFamilyEntry(passive));
+				const passiveEntry = this.authoritativeAgentFamilyEntryForSessionId(passive.info.id, catalog);
+				assertAgentFamilyReach(this.authoritativeAgentFamilyEntry(currentState, catalog), passiveEntry, catalog);
 			} catch (error) {
 				if (error instanceof Error && error.message === AGENT_FAMILY_REACH_ERROR) continue;
 				throw error;
@@ -2901,7 +3243,7 @@ export class AgentDaemon {
 			residentIds.add(passive.info.id);
 		}
 		return {
-			current: this.createAgentObserveSummary(currentState, currentState),
+			current: this.createAgentObserveSummary(currentState, currentState, catalog),
 			agents,
 		};
 	}
@@ -2910,10 +3252,12 @@ export class AgentDaemon {
 		currentState: ActiveSessionState,
 		target: string,
 	): Promise<AgentObserveAgentSnapshot> {
-		const targetState = await this.getOrHydrateAuthorizedAgentFamilyTarget(currentState, target);
-		this.assertAgentFamilyReachable(currentState, targetState);
+		const { targetState, catalog } = await this.getOrHydrateAuthorizedAgentFamilyTarget(currentState, target);
+		// Hydration may mutate live endpoint fields. Re-authorize and label only from the
+		// captured catalog that authorized the wake, never from a post-hydration rescan.
+		this.assertAgentFamilyReachable(currentState, targetState, catalog);
 		return {
-			agent: this.createAgentObserveSummary(targetState, currentState),
+			agent: this.createAgentObserveSummary(targetState, currentState, catalog),
 		};
 	}
 
@@ -2921,14 +3265,15 @@ export class AgentDaemon {
 		currentState: ActiveSessionState,
 		input: AgentObserveRecentMessagesInput,
 	): Promise<AgentObserveRecentMessagesResult> {
-		const targetState = await this.getOrHydrateAuthorizedAgentFamilyTarget(currentState, input.target);
-		this.assertAgentFamilyReachable(currentState, targetState);
+		const { targetState, catalog } = await this.getOrHydrateAuthorizedAgentFamilyTarget(currentState, input.target);
+		// See getAgent: an observation must use its original authorization snapshot.
+		this.assertAgentFamilyReachable(currentState, targetState, catalog);
 		const limit = normalizeObserveLimit(input.limit);
 		const maxChars = normalizeObserveMaxChars(input.maxChars);
 		const messages = targetState.runtime.session.messages;
 		const startIndex = Math.max(0, messages.length - limit);
 		return {
-			agent: this.createAgentObserveSummary(targetState, currentState),
+			agent: this.createAgentObserveSummary(targetState, currentState, catalog),
 			messages: messages
 				.slice(startIndex)
 				.map((message, offset) => createAgentObserveMessagePreview(message, startIndex + offset, maxChars)),
@@ -2941,8 +3286,17 @@ export class AgentDaemon {
 	private createAgentObserveSummary(
 		state: ActiveSessionState,
 		currentState: ActiveSessionState,
+		catalog: readonly AgentFamilyCatalogEntry[],
 	): AgentObserveAgentSummary {
 		const summary = summaryForActiveSession(state);
+		// The catalog is the authorization snapshot, so relationship fields must not
+		// be re-derived from a runtime that may have changed while a passive target woke.
+		const topology = this.authoritativeAgentFamilyEntry(state, catalog);
+		const parentState = topology.parentSessionId
+			? [...this.sessions.values()].find(
+					(candidate) => candidate.runtime.session.sessionId === topology.parentSessionId,
+				)
+			: undefined;
 		const session = state.runtime.session;
 		const messages = session.messages;
 		const latest = messages.at(-1);
@@ -2971,8 +3325,8 @@ export class AgentDaemon {
 			messageCount: summary.messageCount,
 			queuedCount: summary.sessionActions.queuedCount,
 			isSessionActive: summary.isSessionActive,
-			...(summary.parentActiveSessionId ? { parentActiveSessionId: summary.parentActiveSessionId } : {}),
-			...(summary.parentSessionId ? { parentSessionId: summary.parentSessionId } : {}),
+			...(parentState ? { parentActiveSessionId: parentState.activeSessionId } : {}),
+			...(topology.parentSessionId ? { parentSessionId: topology.parentSessionId } : {}),
 			...(summary.rlmChildId ? { rlmChildId: summary.rlmChildId } : {}),
 			...(summary.rlmParentNodeId ? { rlmParentNodeId: summary.rlmParentNodeId } : {}),
 			...(summary.firstMessage ? { firstMessage: summary.firstMessage } : {}),
@@ -3460,7 +3814,7 @@ export class AgentDaemon {
 			case "ack_result":
 				return undefined;
 			case "list": {
-				const activeSessions = Array.from(this.sessions.values());
+				const activeSessions = Array.from(this.sessions.values()).filter((state) => this.isPublicRlmState(state));
 				const scheduledJobs = this.cronStore.list();
 				if (!command.all) {
 					return success(command.id, "list", {
@@ -3498,7 +3852,7 @@ export class AgentDaemon {
 				let sessionDir: string | undefined;
 				if ("activeSessionId" in command) {
 					activeSessionId = command.activeSessionId;
-					const sessionManager = this.getSessionState(activeSessionId).runtime.session.sessionManager;
+					const sessionManager = this.getBoundSessionState(activeSessionId).runtime.session.sessionManager;
 					cwd = sessionManager.getCwd();
 					sessionDir = sessionManager.getSessionDir();
 				} else {
@@ -3653,7 +4007,7 @@ export class AgentDaemon {
 
 			case "detach": {
 				if (command.activeSessionId) {
-					const state = this.getSessionState(command.activeSessionId);
+					const state = this.getBoundSessionState(command.activeSessionId);
 					this.detachClientFromSession(client, state);
 				} else {
 					this.detachClient(client);
@@ -3668,7 +4022,7 @@ export class AgentDaemon {
 			}
 
 			case "rename": {
-				const state = this.getSessionState(command.activeSessionId);
+				const state = this.getBoundSessionState(command.activeSessionId);
 				const name = command.name.trim();
 				if (!name) {
 					throw new Error("Session name cannot be empty");
@@ -3679,7 +4033,7 @@ export class AgentDaemon {
 
 			case "rename_saved_session": {
 				if (command.activeSessionId) {
-					this.getSessionState(command.activeSessionId);
+					this.getBoundSessionState(command.activeSessionId);
 				}
 				const state = this.findActiveSessionByFile(command.sessionPath);
 				const name = command.name.trim();
@@ -3720,7 +4074,7 @@ export class AgentDaemon {
 
 			case "delete_saved_session": {
 				if (command.activeSessionId) {
-					this.getSessionState(command.activeSessionId);
+					this.getBoundSessionState(command.activeSessionId);
 				}
 				if (this.findActiveSessionByFile(command.sessionPath)) {
 					throw new Error("Cannot delete the currently active session");
@@ -3906,26 +4260,26 @@ export class AgentDaemon {
 			}
 
 			case "restore_next_turn": {
-				const state = this.getSessionState(command.activeSessionId);
+				const state = this.getBoundSessionState(command.activeSessionId);
 				state.runtime.session.restorePendingNextTurnMessages(command.messages);
 				return success(command.id, "restore_next_turn");
 			}
 
 			case "restore_actions": {
-				const state = this.getSessionState(command.activeSessionId);
+				const state = this.getBoundSessionState(command.activeSessionId);
 				const restored = await state.runtime.session.restoreSessionActions(command.snapshot);
 				if (restored > 0) this.recordWorkerRecoveryState(state, "actions_restored", true);
 				return success(command.id, "restore_actions", { restored });
 			}
 
 			case "append_custom_message": {
-				const state = this.getSessionState(command.activeSessionId);
+				const state = this.getBoundSessionState(command.activeSessionId);
 				await state.runtime.session.sendCustomMessage(command.message);
 				return success(command.id, "append_custom_message");
 			}
 
 			case "resume_queue": {
-				const state = this.getSessionState(command.activeSessionId);
+				const state = this.getBoundSessionState(command.activeSessionId);
 				if (!state.runtime.session.resumeQueuedWork()) {
 					const error = new Error("No queued work to resume");
 					return failure(command.id, "resume_queue", error, serializeDaemonError(error));
@@ -3935,7 +4289,7 @@ export class AgentDaemon {
 
 			case "send_message": {
 				const fromState = command.fromActiveSessionId
-					? this.getSessionState(command.fromActiveSessionId)
+					? this.getBoundSessionState(command.fromActiveSessionId)
 					: undefined;
 				const receipt = await this.sendAgentSessionMessage({
 					targetSelector: command.targetActiveSessionId,
@@ -3965,7 +4319,7 @@ export class AgentDaemon {
 			}
 
 			case "agent_messages_clear": {
-				const state = this.getSessionState(command.activeSessionId);
+				const state = this.getBoundSessionState(command.activeSessionId);
 				const cleared = await this.withAgentMessageTargetLock(state.activeSessionId, async () => {
 					this.agentMessageRateLimiter.clearMatching((key) => key.endsWith(`->${state.activeSessionId}`));
 					return state.runtime.session.clearQueuedUserMessagesMatching(isAgentSessionMessagePrompt);
@@ -3974,13 +4328,13 @@ export class AgentDaemon {
 			}
 
 			case "abort": {
-				const state = this.getSessionState(command.activeSessionId);
+				const state = this.getBoundSessionState(command.activeSessionId);
 				state.runtime.session.requestAbort();
 				return success(command.id, "abort");
 			}
 
 			case "start_side_question": {
-				const state = this.getSessionState(command.activeSessionId);
+				const state = this.getBoundSessionState(command.activeSessionId);
 				if (this.sideQuestionRuns.has(command.sideQuestionId)) {
 					throw new Error(`Side question already exists: ${command.sideQuestionId}`);
 				}
@@ -4018,7 +4372,7 @@ export class AgentDaemon {
 			}
 
 			case "abort_side_question": {
-				this.getSessionState(command.activeSessionId);
+				this.getBoundSessionState(command.activeSessionId);
 				const entry = this.sideQuestionRuns.get(command.sideQuestionId);
 				if (!entry || entry.client !== client || entry.activeSessionId !== command.activeSessionId) {
 					return success(command.id, "abort_side_question", { aborted: false });
@@ -4028,7 +4382,7 @@ export class AgentDaemon {
 			}
 
 			case "execute_bash": {
-				const state = this.getSessionState(command.activeSessionId);
+				const state = this.getBoundSessionState(command.activeSessionId);
 				if (state.runtime.session.isBashRunning) {
 					throw new Error("A bash command is already running");
 				}
@@ -4050,7 +4404,7 @@ export class AgentDaemon {
 			}
 
 			case "execute_bash_and_wait": {
-				const state = this.getSessionState(command.activeSessionId);
+				const state = this.getBoundSessionState(command.activeSessionId);
 				return success(
 					command.id,
 					"execute_bash_and_wait",
@@ -4059,19 +4413,19 @@ export class AgentDaemon {
 			}
 
 			case "abort_bash": {
-				const state = this.getSessionState(command.activeSessionId);
+				const state = this.getBoundSessionState(command.activeSessionId);
 				state.runtime.session.abortBash();
 				return success(command.id, "abort_bash");
 			}
 
 			case "cancel_rlm_child": {
-				const state = this.getSessionState(command.activeSessionId);
+				const state = this.getBoundSessionState(command.activeSessionId);
 				const cancelled = state.runtime.session.cancelRlmChildRun(command.childId);
 				return success(command.id, "cancel_rlm_child", { cancelled });
 			}
 
 			case "delete_rlm_subagent": {
-				const state = this.getSessionState(command.activeSessionId);
+				const state = this.getBoundSessionState(command.activeSessionId);
 				const isResidentChildRunning = () => {
 					const childState = [...this.sessions.values()].find(
 						(candidate) =>
@@ -4089,17 +4443,18 @@ export class AgentDaemon {
 				return success(command.id, "delete_rlm_subagent", {
 					deleted: result === "deleted",
 					...(result === "running" ? { reason: "running" } : {}),
+					...(result === "preserved_newer" ? { reason: "stale" } : {}),
 				});
 			}
 
 			case "wait_for_idle": {
-				const state = this.getSessionState(command.activeSessionId);
+				const state = this.getBoundSessionState(command.activeSessionId);
 				await state.runtime.session.waitForIdle();
 				return success(command.id, "wait_for_idle");
 			}
 
 			case "wait_for_headless_completion": {
-				const state = this.getSessionState(command.activeSessionId);
+				const state = this.getBoundSessionState(command.activeSessionId);
 				return success(
 					command.id,
 					"wait_for_headless_completion",
@@ -4108,49 +4463,49 @@ export class AgentDaemon {
 			}
 
 			case "get_session_header": {
-				const state = this.getSessionState(command.activeSessionId);
+				const state = this.getBoundSessionState(command.activeSessionId);
 				return success(command.id, "get_session_header", {
 					header: state.runtime.session.sessionManager.getHeader(),
 				});
 			}
 
 			case "get_state": {
-				const state = this.getSessionState(command.activeSessionId);
+				const state = this.getBoundSessionState(command.activeSessionId);
 				return success(command.id, "get_state", summaryForActiveSession(state));
 			}
 
 			case "get_connection_state": {
-				const state = this.getSessionState(command.activeSessionId);
+				const state = this.getBoundSessionState(command.activeSessionId);
 				return success(command.id, "get_connection_state", this.createConnectionState(state));
 			}
 
 			case "get_messages": {
-				const state = this.getSessionState(command.activeSessionId);
+				const state = this.getBoundSessionState(command.activeSessionId);
 				return success(command.id, "get_messages", {
 					messages: state.runtime.session.messages,
 				});
 			}
 
 			case "get_session_stats": {
-				const state = this.getSessionState(command.activeSessionId);
+				const state = this.getBoundSessionState(command.activeSessionId);
 				const stats: SessionStats = state.runtime.session.getSessionStats();
 				return success(command.id, "get_session_stats", stats);
 			}
 
 			case "get_context_tree": {
-				const state = this.getSessionState(command.activeSessionId);
+				const state = this.getBoundSessionState(command.activeSessionId);
 				return success(command.id, "get_context_tree", state.runtime.session.getContextTree());
 			}
 
 			case "get_commands": {
-				const state = this.getSessionState(command.activeSessionId);
+				const state = this.getBoundSessionState(command.activeSessionId);
 				return success(command.id, "get_commands", {
 					commands: createAgentConnectionCommands(state.runtime.session),
 				});
 			}
 
 			case "get_resource_snapshot": {
-				const state = this.getSessionState(command.activeSessionId);
+				const state = this.getBoundSessionState(command.activeSessionId);
 				return success(
 					command.id,
 					"get_resource_snapshot",
@@ -4159,14 +4514,14 @@ export class AgentDaemon {
 			}
 
 			case "get_available_models": {
-				const state = this.getSessionState(command.activeSessionId);
+				const state = this.getBoundSessionState(command.activeSessionId);
 				return success(command.id, "get_available_models", {
 					models: await state.runtime.session.modelRegistry.refreshAvailableModels(),
 				});
 			}
 
 			case "get_model_catalog": {
-				const state = this.getSessionState(command.activeSessionId);
+				const state = this.getBoundSessionState(command.activeSessionId);
 				return success(
 					command.id,
 					"get_model_catalog",
@@ -4175,7 +4530,7 @@ export class AgentDaemon {
 			}
 
 			case "get_queue": {
-				const state = this.getSessionState(command.activeSessionId);
+				const state = this.getBoundSessionState(command.activeSessionId);
 				return success(command.id, "get_queue", {
 					steering: [...state.runtime.session.getSteeringMessagePreviews()],
 					followUp: [...state.runtime.session.getFollowUpMessagePreviews()],
@@ -4183,7 +4538,7 @@ export class AgentDaemon {
 			}
 
 			case "mutate_queued_message": {
-				const state = this.getSessionState(command.activeSessionId);
+				const state = this.getBoundSessionState(command.activeSessionId);
 				const status = state.runtime.session.mutateQueuedMessage(
 					command.lane,
 					command.index,
@@ -4194,19 +4549,23 @@ export class AgentDaemon {
 			}
 
 			case "clear_queue": {
-				const state = this.getSessionState(command.activeSessionId);
+				const state = this.getBoundSessionState(command.activeSessionId);
 				return success(command.id, "clear_queue", state.runtime.session.clearQueue());
 			}
 
 			case "abort_and_clear_queue": {
-				const state = this.getSessionState(command.activeSessionId);
+				const state = this.getBoundSessionState(command.activeSessionId);
 				const queue = state.runtime.session.clearQueue();
 				state.runtime.session.requestAbort();
 				return success(command.id, "abort_and_clear_queue", queue);
 			}
 
 			case "cron_list": {
+				if (command.activeSessionId) this.getBoundSessionState(command.activeSessionId);
 				const jobs = this.cronStore.list().filter((job) => {
+					if (!this.isPublicCronJob(job)) {
+						return false;
+					}
 					if (!command.includeInactive && job.status !== "active" && job.status !== "paused") {
 						return false;
 					}
@@ -4219,11 +4578,13 @@ export class AgentDaemon {
 			}
 
 			case "heartbeats_list":
+				if (command.activeSessionId) this.getBoundSessionState(command.activeSessionId);
 				return success(command.id, "heartbeats_list", {
-					heartbeats: this.listHeartbeats(),
+					heartbeats: this.listHeartbeats(command.activeSessionId),
 				});
 
 			case "heartbeat_manage": {
+				if (this.sessions.has(command.activeSessionId)) this.getBoundSessionState(command.activeSessionId);
 				const heartbeat = this.manageHeartbeat(command.activeSessionId, command.jobId, command.action);
 				if (!heartbeat) {
 					throw new Error(`No active heartbeat found: ${command.jobId}`);
@@ -4232,12 +4593,17 @@ export class AgentDaemon {
 			}
 
 			case "cron_add": {
-				const state = this.getSessionState(command.activeSessionId);
+				const state = this.getBoundSessionState(command.activeSessionId);
 				const job = this.createCronJobForState(state, command.schedule, command.prompt);
 				return success(command.id, "cron_add", { job });
 			}
 
 			case "cron_cancel": {
+				if (command.activeSessionId) this.getBoundSessionState(command.activeSessionId);
+				const existingJob = this.cronStore.list().find((job) => job.id === command.jobId);
+				if (!existingJob || !this.isPublicCronJob(existingJob)) {
+					throw new Error(`No cron job found: ${command.jobId}`);
+				}
 				const job = this.cronStore.cancel(command.jobId);
 				if (!job) {
 					throw new Error(`No cron job found: ${command.jobId}`);
@@ -4251,7 +4617,7 @@ export class AgentDaemon {
 			}
 
 			case "heartbeat_get": {
-				const state = this.getSessionState(command.activeSessionId);
+				const state = this.getBoundSessionState(command.activeSessionId);
 				const heartbeat = this.cronStore.getHeartbeat(state.activeSessionId);
 				return success(command.id, "heartbeat_get", {
 					heartbeat: heartbeat ?? null,
@@ -4259,14 +4625,14 @@ export class AgentDaemon {
 			}
 
 			case "heartbeat_set": {
-				const state = this.getSessionState(command.activeSessionId);
+				const state = this.getBoundSessionState(command.activeSessionId);
 				const deliveryMode = normalizeHeartbeatDeliveryMode(command.deliveryMode);
 				const heartbeat = this.createHeartbeatForState(state, command.schedule, command.prompt, deliveryMode);
 				return success(command.id, "heartbeat_set", { heartbeat });
 			}
 
 			case "heartbeat_update": {
-				const state = this.getSessionState(command.activeSessionId);
+				const state = this.getBoundSessionState(command.activeSessionId);
 				const heartbeat = this.updateHeartbeatForState(state, command.action);
 				return success(command.id, "heartbeat_update", {
 					heartbeat: heartbeat ?? null,
@@ -4274,7 +4640,7 @@ export class AgentDaemon {
 			}
 
 			case "set_model": {
-				const state = this.getSessionState(command.activeSessionId);
+				const state = this.getBoundSessionState(command.activeSessionId);
 				const session = state.runtime.session;
 				const availableModels = await session.modelRegistry.refreshAvailableModels();
 				const model = availableModels.find((candidate) => {
@@ -4290,7 +4656,7 @@ export class AgentDaemon {
 			}
 
 			case "cycle_model": {
-				const state = this.getSessionState(command.activeSessionId);
+				const state = this.getBoundSessionState(command.activeSessionId);
 				const session = state.runtime.session;
 				const result = await session.cycleModel(command.direction, {
 					waitForExtensions: !(session.isStreaming || session.isCompacting),
@@ -4299,68 +4665,68 @@ export class AgentDaemon {
 			}
 
 			case "set_scoped_models": {
-				const state = this.getSessionState(command.activeSessionId);
+				const state = this.getBoundSessionState(command.activeSessionId);
 				state.runtime.session.setScopedModels(command.scopedModels);
 				return success(command.id, "set_scoped_models");
 			}
 
 			case "set_thinking_level": {
-				const state = this.getSessionState(command.activeSessionId);
+				const state = this.getBoundSessionState(command.activeSessionId);
 				state.runtime.session.setThinkingLevel(command.level);
 				return success(command.id, "set_thinking_level");
 			}
 
 			case "set_service_tier": {
-				const state = this.getSessionState(command.activeSessionId);
+				const state = this.getBoundSessionState(command.activeSessionId);
 				state.runtime.session.setServiceTier(command.serviceTier);
 				return success(command.id, "set_service_tier");
 			}
 
 			case "cycle_thinking_level": {
-				const state = this.getSessionState(command.activeSessionId);
+				const state = this.getBoundSessionState(command.activeSessionId);
 				const level = state.runtime.session.cycleThinkingLevel();
 				return success(command.id, "cycle_thinking_level", level ? { level } : null);
 			}
 
 			case "set_transport": {
-				const state = this.getSessionState(command.activeSessionId);
+				const state = this.getBoundSessionState(command.activeSessionId);
 				state.runtime.session.settingsManager.setTransport(command.transport);
 				state.runtime.session.agent.transport = command.transport;
 				return success(command.id, "set_transport");
 			}
 
 			case "set_steering_mode": {
-				const state = this.getSessionState(command.activeSessionId);
+				const state = this.getBoundSessionState(command.activeSessionId);
 				state.runtime.session.setSteeringMode(command.mode);
 				return success(command.id, "set_steering_mode");
 			}
 
 			case "set_follow_up_mode": {
-				const state = this.getSessionState(command.activeSessionId);
+				const state = this.getBoundSessionState(command.activeSessionId);
 				state.runtime.session.setFollowUpMode(command.mode);
 				return success(command.id, "set_follow_up_mode");
 			}
 
 			case "set_auto_compaction": {
-				const state = this.getSessionState(command.activeSessionId);
+				const state = this.getBoundSessionState(command.activeSessionId);
 				state.runtime.session.setAutoCompactionEnabled(command.enabled);
 				return success(command.id, "set_auto_compaction");
 			}
 
 			case "set_auto_retry": {
-				const state = this.getSessionState(command.activeSessionId);
+				const state = this.getBoundSessionState(command.activeSessionId);
 				state.runtime.session.setAutoRetryEnabled(command.enabled);
 				return success(command.id, "set_auto_retry");
 			}
 
 			case "compact": {
-				const state = this.getSessionState(command.activeSessionId);
+				const state = this.getBoundSessionState(command.activeSessionId);
 				const result = await state.runtime.session.compact(command.customInstructions);
 				return success(command.id, "compact", result);
 			}
 
 			case "refine": {
-				const state = this.getSessionState(command.activeSessionId);
+				const state = this.getBoundSessionState(command.activeSessionId);
 				const result = await state.runtime.session.refine({
 					instructions: command.instructions,
 					rollbackId: command.rollbackId,
@@ -4370,25 +4736,25 @@ export class AgentDaemon {
 			}
 
 			case "abort_compaction": {
-				const state = this.getSessionState(command.activeSessionId);
+				const state = this.getBoundSessionState(command.activeSessionId);
 				state.runtime.session.abortCompaction();
 				return success(command.id, "abort_compaction");
 			}
 
 			case "abort_branch_summary": {
-				const state = this.getSessionState(command.activeSessionId);
+				const state = this.getBoundSessionState(command.activeSessionId);
 				state.runtime.session.abortBranchSummary();
 				return success(command.id, "abort_branch_summary");
 			}
 
 			case "abort_retry": {
-				const state = this.getSessionState(command.activeSessionId);
+				const state = this.getBoundSessionState(command.activeSessionId);
 				state.runtime.session.abortRetry();
 				return success(command.id, "abort_retry");
 			}
 
 			case "reload": {
-				const state = this.getSessionState(command.activeSessionId);
+				const state = this.getBoundSessionState(command.activeSessionId);
 				// Reload re-evaluates extension modules, which capture client env
 				// (e.g. herdr pane identity) synchronously at load.
 				await withClientEnv(state.clientEnv, () => state.runtime.session.reload());
@@ -4396,7 +4762,7 @@ export class AgentDaemon {
 			}
 
 			case "new_session": {
-				const state = this.getSessionState(command.activeSessionId);
+				const state = this.getBoundSessionState(command.activeSessionId);
 				const options = command.parentSession ? { parentSession: command.parentSession } : undefined;
 				const result = await state.runtime.newSession(options);
 				this.rebindCronJobsToState(state);
@@ -4404,7 +4770,7 @@ export class AgentDaemon {
 			}
 
 			case "switch_session": {
-				const state = this.getSessionState(command.activeSessionId);
+				const state = this.getBoundSessionState(command.activeSessionId);
 				const result = await state.runtime.switchSession(command.sessionPath, {
 					cwdOverride: command.cwdOverride,
 				});
@@ -4413,7 +4779,7 @@ export class AgentDaemon {
 			}
 
 			case "fork": {
-				const state = this.getSessionState(command.activeSessionId);
+				const state = this.getBoundSessionState(command.activeSessionId);
 				const result = await state.runtime.fork(command.entryId, {
 					position: command.position,
 				});
@@ -4422,7 +4788,7 @@ export class AgentDaemon {
 			}
 
 			case "navigate_tree": {
-				const state = this.getSessionState(command.activeSessionId);
+				const state = this.getBoundSessionState(command.activeSessionId);
 				const result = await state.runtime.session.navigateTree(command.targetId, {
 					summarize: command.summarize,
 					customInstructions: command.customInstructions,
@@ -4433,25 +4799,25 @@ export class AgentDaemon {
 			}
 
 			case "import_jsonl": {
-				const state = this.getSessionState(command.activeSessionId);
+				const state = this.getBoundSessionState(command.activeSessionId);
 				const result = await state.runtime.importFromJsonl(command.inputPath, command.cwdOverride);
 				return success(command.id, "import_jsonl", result);
 			}
 
 			case "export_html": {
-				const state = this.getSessionState(command.activeSessionId);
+				const state = this.getBoundSessionState(command.activeSessionId);
 				const path = await state.runtime.session.exportToHtml(command.outputPath);
 				return success(command.id, "export_html", { path });
 			}
 
 			case "export_jsonl": {
-				const state = this.getSessionState(command.activeSessionId);
+				const state = this.getBoundSessionState(command.activeSessionId);
 				const path = state.runtime.session.exportToJsonl(command.outputPath);
 				return success(command.id, "export_jsonl", { path });
 			}
 
 			case "set_session_name": {
-				const state = this.getSessionState(command.activeSessionId);
+				const state = this.getBoundSessionState(command.activeSessionId);
 				const name = command.name.trim();
 				if (!name) {
 					throw new Error("Session name cannot be empty");
@@ -4461,25 +4827,25 @@ export class AgentDaemon {
 			}
 
 			case "get_rlm_max_depth_status": {
-				const state = this.getSessionState(command.activeSessionId);
+				const state = this.getBoundSessionState(command.activeSessionId);
 				return success(command.id, "get_rlm_max_depth_status", state.runtime.session.getRlmMaxDepthStatus());
 			}
 
 			case "set_rlm_max_depth": {
-				const state = this.getSessionState(command.activeSessionId);
+				const state = this.getBoundSessionState(command.activeSessionId);
 				const result = await state.runtime.session.setRlmMaxDepth(command.maxDepth, { global: command.global });
 				return success(command.id, "set_rlm_max_depth", result);
 			}
 
 			case "get_session_context": {
-				const state = this.getSessionState(command.activeSessionId);
+				const state = this.getBoundSessionState(command.activeSessionId);
 				return success(command.id, "get_session_context", {
 					context: state.runtime.session.buildSessionContext(),
 				});
 			}
 
 			case "get_session_tree": {
-				const state = this.getSessionState(command.activeSessionId);
+				const state = this.getBoundSessionState(command.activeSessionId);
 				return success(command.id, "get_session_tree", {
 					flatNodes: state.runtime.session.sessionManager.getFlatTree(),
 					leafId: state.runtime.session.sessionManager.getLeafId(),
@@ -4487,28 +4853,28 @@ export class AgentDaemon {
 			}
 
 			case "get_user_messages_for_forking": {
-				const state = this.getSessionState(command.activeSessionId);
+				const state = this.getBoundSessionState(command.activeSessionId);
 				return success(command.id, "get_user_messages_for_forking", {
 					messages: state.runtime.session.getUserMessagesForForking(),
 				});
 			}
 
 			case "get_last_assistant_text": {
-				const state = this.getSessionState(command.activeSessionId);
+				const state = this.getBoundSessionState(command.activeSessionId);
 				return success(command.id, "get_last_assistant_text", {
 					text: state.runtime.session.getLastAssistantText(),
 				});
 			}
 
 			case "get_system_prompt": {
-				const state = this.getSessionState(command.activeSessionId);
+				const state = this.getBoundSessionState(command.activeSessionId);
 				return success(command.id, "get_system_prompt", {
 					systemPrompt: state.runtime.session.systemPrompt,
 				});
 			}
 
 			case "get_tool_definition": {
-				const state = this.getSessionState(command.activeSessionId);
+				const state = this.getBoundSessionState(command.activeSessionId);
 				return success(command.id, "get_tool_definition", {
 					toolDefinition: createAgentConnectionToolDefinition(
 						state.runtime.session.getToolDefinition(command.name),
@@ -4517,13 +4883,13 @@ export class AgentDaemon {
 			}
 
 			case "set_session_entry_label": {
-				const state = this.getSessionState(command.activeSessionId);
+				const state = this.getBoundSessionState(command.activeSessionId);
 				state.runtime.session.sessionManager.appendLabelChange(command.entryId, command.label);
 				return success(command.id, "set_session_entry_label");
 			}
 
 			case "extension_ui_response": {
-				const state = this.getSessionState(command.activeSessionId);
+				const state = this.getBoundSessionState(command.activeSessionId);
 				const pending = state.extensionUiRequests.get(command.requestId);
 				if (!pending) {
 					throw new Error(`Unknown extension UI request: ${command.requestId}`);
@@ -4950,6 +5316,8 @@ export class AgentDaemon {
 					passive.rootParentState?.runtime.session.sessionFile ??
 					passive.rootInfo?.path,
 				rlmDepth: info.rlmDepth ?? entry.rlmDepth,
+				// Passive rows are not resident daemon runtimes. Registry state is
+				// retained separately below and must not change roster lifecycle.
 				status: "inactive",
 				rlmChildId: entry.childId,
 				rlmChildRegistryStatus: entry.status,
@@ -5035,9 +5403,11 @@ export class AgentDaemon {
 	}
 
 	private async createAgentFamilyRoster(currentState: ActiveSessionState): Promise<AgentFamilyRosterResult> {
-		const catalog = await this.createAgentFamilyCatalog(currentState);
-		const current = catalog.find((entry) => entry.id === currentState.runtime.session.sessionId);
-		if (!current) throw new Error("Current agent is missing from the family catalog");
+		// Roster membership is an authorization surface: capture the same immutable
+		// authoritative topology used by message delivery, never the legacy Map
+		// catalog whose duplicate IDs overwrite one another.
+		const catalog = await this.agentFamilyCatalogEntries();
+		const current = this.authoritativeAgentFamilyEntry(currentState, catalog);
 		return buildAgentFamilyRoster(current, catalog);
 	}
 
@@ -5157,13 +5527,120 @@ export class AgentDaemon {
 		);
 	}
 
+	private isQuarantinedRlmState(state: ActiveSessionState): boolean {
+		let child = state;
+		const visited = new Set<string>();
+		while (child.runtime.metadata.kind === "subagent") {
+			if (visited.has(child.activeSessionId)) return false;
+			if (
+				this.closingSessions.has(child.activeSessionId) ||
+				this.failedTombstonedRlmCloses.has(child.activeSessionId)
+			)
+				return true;
+			visited.add(child.activeSessionId);
+			const { parentActiveSessionId, rlmChildId } = child.runtime.metadata;
+			if (!parentActiveSessionId || !rlmChildId) return false;
+			const parent =
+				this.sessions.get(parentActiveSessionId) ??
+				this.failedTombstonedRlmCloses.get(parentActiveSessionId)?.state;
+			if (!parent) return false;
+			if (parent.runtime.session.isRlmChildDeletionQuarantined?.(rlmChildId) === true) return true;
+			child = parent;
+		}
+		return false;
+	}
+
+	private isPublicRlmState(state: ActiveSessionState): boolean {
+		return !this.closingSessions.has(state.activeSessionId) && !this.isQuarantinedRlmState(state);
+	}
+
+	private findExactRlmState(
+		parentId: string,
+		childId: string,
+		session?: AgentSession,
+	): ActiveSessionState | undefined {
+		return (
+			[...this.failedTombstonedRlmCloses.values()].find(
+				(record) =>
+					record.parentActiveSessionId === parentId &&
+					record.childId === childId &&
+					(!session || record.state.runtime.session === session),
+			)?.state ??
+			[...this.sessions.values()].find((state) => {
+				const metadata = state.runtime.metadata;
+				return (
+					metadata.kind === "subagent" &&
+					metadata.parentActiveSessionId === parentId &&
+					metadata.rlmChildId === childId &&
+					(!session || state.runtime.session === session)
+				);
+			})
+		);
+	}
+
+	private detachTombstonedClose(parent: ActiveSessionState, state: ActiveSessionState, childId: string): void {
+		const existing = this.failedTombstonedRlmCloses.get(state.activeSessionId);
+		if (existing?.state === state) {
+			if (existing.error !== undefined && !existing.cleanup && !existing.retryTimer) {
+				this.scheduleTombstonedCloseRetry(existing);
+			}
+			return;
+		}
+		const record: FailedTombstonedRlmClose = {
+			state,
+			parentActiveSessionId: parent.activeSessionId,
+			childId,
+			retryAttempt: 0,
+		};
+		this.failedTombstonedRlmCloses.set(state.activeSessionId, record);
+		this.runTombstonedCloseAttempt(record);
+	}
+
+	private runTombstonedCloseAttempt(record: FailedTombstonedRlmClose): void {
+		if (this.shuttingDown || this.failedTombstonedRlmCloses.get(record.state.activeSessionId) !== record) return;
+		record.retryTimer = undefined;
+		record.error = undefined;
+		const cleanup = Promise.resolve().then(() => this.closeSession(record.state, "killed", false));
+		record.cleanup = cleanup;
+		void cleanup.then(
+			() => {
+				if (this.failedTombstonedRlmCloses.get(record.state.activeSessionId) !== record) return;
+				this.failedTombstonedRlmCloses.delete(record.state.activeSessionId);
+			},
+			(error: unknown) => {
+				if (this.failedTombstonedRlmCloses.get(record.state.activeSessionId) !== record) return;
+				record.error = error;
+				record.cleanup = undefined;
+				this.scheduleTombstonedCloseRetry(record);
+			},
+		);
+	}
+
+	private scheduleTombstonedCloseRetry(record: FailedTombstonedRlmClose): void {
+		if (this.shuttingDown || record.retryTimer || record.cleanup) return;
+		const delayMs = Math.min(
+			TOMBSTONED_CLOSE_RETRY_BASE_MS * 2 ** record.retryAttempt,
+			TOMBSTONED_CLOSE_RETRY_MAX_MS,
+		);
+		record.retryAttempt++;
+		record.retryTimer = setTimeout(() => this.runTombstonedCloseAttempt(record), delayMs);
+		record.retryTimer.unref();
+	}
+
+	private clearTombstonedCloseRetries(): void {
+		for (const record of this.failedTombstonedRlmCloses.values()) {
+			if (record.retryTimer) clearTimeout(record.retryTimer);
+			record.retryTimer = undefined;
+		}
+	}
+
 	// Half-bound sessions are hidden from other sessions' listings; the current
 	// session stays visible to itself (controllers run during its own bind).
 	private listTargetableSessionStates(current: ActiveSessionState): ActiveSessionState[] {
 		return [...this.sessions.values()].filter(
 			(state) =>
-				state.activeSessionId === current.activeSessionId ||
-				(!this.bindingSessions.has(state.activeSessionId) && !this.closingSessions.has(state.activeSessionId)),
+				this.isPublicRlmState(state) &&
+				(state.activeSessionId === current.activeSessionId || !this.bindingSessions.has(state.activeSessionId)),
 		);
 	}
 
@@ -5255,54 +5732,256 @@ export class AgentDaemon {
 		};
 	}
 
-	private passiveAgentFamilyEntry(passive: PassiveRlmSubagent): AgentFamilyCatalogEntry {
-		const entry = passive.entry;
-		const depth = passive.info.rlmDepth ?? entry.rlmDepth ?? passive.chain.length;
+	/** Capture persisted topology once for an authorization decision. */
+	private async agentFamilyCatalogEntries(): Promise<readonly AgentFamilyCatalogEntry[]> {
+		const saved = await SessionManager.listAll(undefined, this.options.defaultSessionConfig.sessionDir);
+		const entries: AgentFamilyCatalogCandidate[] = await Promise.all(
+			saved.map((info) => this.savedAgentFamilyCandidate(info)),
+		);
+		// Artifact-resident descendants are absent from the saved-session scan.
+		for (const passive of await this.listPassiveRlmSubagents(saved, true)) {
+			entries.push(await this.passiveAgentFamilyCandidate(passive));
+		}
+		for (const state of this.sessions.values()) entries.push(this.residentAgentFamilyCandidate(state));
+		for (const peer of this.remoteAgentPeers.values()) entries.push(this.remoteAgentFamilyCandidate(peer));
+		return Object.freeze(this.mergeEquivalentAgentFamilyCatalogEntries(entries));
+	}
+
+	/** The header is the only durable evidence that a saved depth/path was explicit. */
+	private async persistedTopologyClaims(sessionPath: string): Promise<{ depth?: number; parentSessionPath?: string }> {
+		try {
+			const firstLine = (await readFile(sessionPath, "utf8")).split("\n", 1)[0];
+			if (!firstLine) return {};
+			const header = JSON.parse(firstLine) as { rlmDepth?: unknown; parentSession?: unknown };
+			const depth =
+				typeof header.rlmDepth === "number" && Number.isSafeInteger(header.rlmDepth) && header.rlmDepth >= 0
+					? header.rlmDepth
+					: undefined;
+			// Session forks also persist parentSession as provenance while retaining
+			// depth zero. Only positive/unknown-depth headers may claim a family edge.
+			const parentSessionPath =
+				depth !== 0 && typeof header.parentSession === "string" && header.parentSession
+					? canonicalSessionPath(
+							isAbsolute(header.parentSession)
+								? header.parentSession
+								: resolve(dirname(sessionPath), header.parentSession),
+						)
+					: undefined;
+			return { ...(depth !== undefined ? { depth } : {}), ...(parentSessionPath ? { parentSessionPath } : {}) };
+		} catch {
+			return {};
+		}
+	}
+
+	private async savedAgentFamilyCandidate(info: SessionInfo): Promise<AgentFamilyCatalogCandidate> {
+		const claims = await this.persistedTopologyClaims(info.path);
+		return {
+			id: info.id,
+			...(info.name ? { name: info.name } : {}),
+			// resolveSessionRlmDepth is retained only as a usable legacy fallback.
+			// It is deliberately not a claim and therefore cannot contradict an overlay.
+			depth: info.rlmDepth,
+			status: "inactive",
+			sessionPath: canonicalSessionPath(info.path),
+			source: "saved",
+			...(claims.depth !== undefined ? { depthClaim: claims.depth } : {}),
+			...(claims.parentSessionPath
+				? { parentSessionPath: claims.parentSessionPath, parentSessionPathClaim: claims.parentSessionPath }
+				: {}),
+		};
+	}
+
+	private remoteAgentFamilyCandidate(peer: AgentSessionMessageAgentSummary): AgentFamilyCatalogCandidate {
+		// Remote peer state is untrusted topology input. In particular, never let a
+		// malformed subagent be silently coerced into a sibling root by `?? 0`.
+		const depth = peer.rlmDepth;
+		const hasParentSessionId = peer.parentSessionId !== undefined;
+		const hasParentSessionPath = peer.parentSessionPath !== undefined;
+		const parentSessionId =
+			typeof peer.parentSessionId === "string" && peer.parentSessionId.trim() ? peer.parentSessionId : undefined;
 		const parentSessionPath =
-			depth > 0
-				? (entry.parentSessionFile ??
-					passive.chain.at(-2)?.sessionFile ??
-					passive.rootParentState?.runtime.session.sessionFile ??
-					passive.rootInfo?.path)
+			typeof peer.parentSessionPath === "string" && peer.parentSessionPath.trim()
+				? canonicalSessionPath(peer.parentSessionPath)
+				: undefined;
+		if (
+			typeof depth !== "number" ||
+			!Number.isSafeInteger(depth) ||
+			depth < 0 ||
+			(depth === 0 && (hasParentSessionId || hasParentSessionPath)) ||
+			(depth > 0 && !parentSessionId && !parentSessionPath)
+		) {
+			throw new Error(AGENT_FAMILY_REACH_ERROR);
+		}
+		return {
+			id: peer.sessionId,
+			...(peer.sessionName ? { name: peer.sessionName } : {}),
+			depth,
+			status: peer.status ?? "idle",
+			...(peer.sessionPath ? { sessionPath: canonicalSessionPath(peer.sessionPath) } : {}),
+			source: "remote",
+			depthClaim: depth,
+			...(parentSessionId ? { parentSessionId, parentSessionIdClaim: parentSessionId } : {}),
+			...(parentSessionPath ? { parentSessionPath, parentSessionPathClaim: parentSessionPath } : {}),
+		};
+	}
+
+	private residentAgentFamilyCandidate(state: ActiveSessionState): AgentFamilyCatalogCandidate {
+		const entry = this.agentFamilyEntry(state);
+		const session = state.runtime.session;
+		const metadata = state.runtime.metadata;
+		const headerParent = entry.depth > 0 ? this.resolveHeaderParentSessionPath(state) : undefined;
+		const parentSessionId = entry.depth > 0 ? metadata.parentSessionId : undefined;
+		const parentSessionPath = entry.depth > 0 ? (headerParent ?? metadata.parentSessionFile) : undefined;
+		// A root has no family parent claim. Depth-zero fork provenance in
+		// parentSession/metadata must not turn the fork into an RLM child.
+		const isUnparentedTopLevel =
+			metadata.kind === "top-level" && !headerParent && !parentSessionId && !parentSessionPath;
+		const depthClaim =
+			!isUnparentedTopLevel &&
+			typeof session.rlmDepth === "number" &&
+			Number.isSafeInteger(session.rlmDepth) &&
+			session.rlmDepth >= 0
+				? session.rlmDepth
 				: undefined;
 		return {
+			...entry,
+			...(isUnparentedTopLevel ? { depth: 0 } : {}),
+			source: "resident",
+			...(depthClaim !== undefined ? { depthClaim } : {}),
+			...(parentSessionId ? { parentSessionId, parentSessionIdClaim: parentSessionId } : {}),
+			...(parentSessionPath
+				? {
+						parentSessionPath: canonicalSessionPath(parentSessionPath),
+						parentSessionPathClaim: canonicalSessionPath(parentSessionPath),
+					}
+				: {}),
+		};
+	}
+
+	/**
+	 * Merge a durable row with a passive/resident view only if all *present*
+	 * topology claims agree. In particular, the depth produced for legacy saved
+	 * files is a fallback, not evidence against a newer explicit overlay.
+	 */
+	private mergeEquivalentAgentFamilyCatalogEntries(
+		entries: readonly AgentFamilyCatalogCandidate[],
+	): AgentFamilyCatalogEntry[] {
+		const canonical = entries.map((entry) => ({
+			...entry,
+			...(entry.sessionPath ? { sessionPath: canonicalSessionPath(entry.sessionPath) } : {}),
+			...(entry.parentSessionPath ? { parentSessionPath: canonicalSessionPath(entry.parentSessionPath) } : {}),
+			...(entry.parentSessionPathClaim
+				? { parentSessionPathClaim: canonicalSessionPath(entry.parentSessionPathClaim) }
+				: {}),
+		}));
+		const compatible = (left: AgentFamilyCatalogCandidate, right: AgentFamilyCatalogCandidate) =>
+			left.id === right.id &&
+			left.sessionPath === right.sessionPath &&
+			(left.depthClaim === undefined || right.depthClaim === undefined || left.depthClaim === right.depthClaim) &&
+			(left.parentSessionPathClaim === undefined ||
+				right.parentSessionPathClaim === undefined ||
+				left.parentSessionPathClaim === right.parentSessionPathClaim) &&
+			(left.parentSessionIdClaim === undefined ||
+				right.parentSessionIdClaim === undefined ||
+				left.parentSessionIdClaim === right.parentSessionIdClaim);
+		const groups: AgentFamilyCatalogCandidate[][] = [];
+		for (const entry of canonical) {
+			const group = groups.find((candidate) => candidate.every((member) => compatible(member, entry)));
+			if (group) group.push(entry);
+			else groups.push([entry]);
+		}
+		const sourceRank: Record<AgentFamilyCatalogSource, number> = {
+			saved: 3,
+			passive: 2,
+			resident: 1,
+			remote: 0,
+		};
+		const statusRank: Record<AgentFamilyCatalogEntry["status"], number> = {
+			inactive: 0,
+			idle: 1,
+			running: 2,
+		};
+		const stable = (values: readonly (string | undefined)[]) =>
+			values.filter((value): value is string => value !== undefined).sort()[0];
+		const preferred = <T>(
+			rows: readonly AgentFamilyCatalogCandidate[],
+			get: (row: AgentFamilyCatalogCandidate) => T | undefined,
+		) =>
+			[...rows]
+				.sort((left, right) => sourceRank[right.source] - sourceRank[left.source])
+				.map(get)
+				.find((value): value is T => value !== undefined);
+		return groups.map((rows) => {
+			const status = rows.reduce<AgentFamilyCatalogEntry["status"]>(
+				(best, row) => (statusRank[row.status] > statusRank[best] ? row.status : best),
+				"inactive",
+			);
+			const depth = preferred(rows, (row) => row.depthClaim) ?? preferred(rows, (row) => row.depth)!;
+			const parentSessionId = preferred(rows, (row) => row.parentSessionIdClaim);
+			const parentSessionPath = preferred(rows, (row) => row.parentSessionPathClaim);
+			return {
+				id: rows[0]!.id,
+				depth,
+				status,
+				...(stable(rows.map((row) => row.name)) ? { name: stable(rows.map((row) => row.name)) } : {}),
+				...(parentSessionId ? { parentSessionId } : {}),
+				...(parentSessionPath ? { parentSessionPath } : {}),
+				...(rows[0]!.sessionPath ? { sessionPath: rows[0]!.sessionPath } : {}),
+			};
+		});
+	}
+
+	private async passiveAgentFamilyCandidate(passive: PassiveRlmSubagent): Promise<AgentFamilyCatalogCandidate> {
+		const entry = passive.entry;
+		const claims = await this.persistedTopologyClaims(entry.sessionFile);
+		const registryParentPath = entry.parentSessionFile ? canonicalSessionPath(entry.parentSessionFile) : undefined;
+		const parentSessionPath = claims.parentSessionPath ?? registryParentPath;
+		const depthClaim = claims.depth ?? entry.rlmDepth;
+		return {
 			id: passive.info.id,
-			name: passive.info.name ?? entry.sessionName,
-			depth,
-			status: "idle",
-			...(depth > 0 && entry.parentSessionId ? { parentSessionId: entry.parentSessionId } : {}),
-			...(parentSessionPath ? { parentSessionPath: canonicalSessionPath(parentSessionPath) } : {}),
+			...((passive.info.name ?? entry.sessionName) ? { name: passive.info.name ?? entry.sessionName } : {}),
+			depth: depthClaim ?? passive.info.rlmDepth,
+			status: "inactive",
 			sessionPath: canonicalSessionPath(entry.sessionFile),
+			source: "passive",
+			...(depthClaim !== undefined ? { depthClaim } : {}),
+			...(entry.parentSessionId
+				? { parentSessionId: entry.parentSessionId, parentSessionIdClaim: entry.parentSessionId }
+				: {}),
+			...(parentSessionPath ? { parentSessionPath, parentSessionPathClaim: parentSessionPath } : {}),
 		};
 	}
 
 	private async getOrHydrateAuthorizedAgentFamilyTarget(
 		currentState: ActiveSessionState,
 		target: string,
-	): Promise<ActiveSessionState> {
+	): Promise<{ targetState: ActiveSessionState; catalog: readonly AgentFamilyCatalogEntry[] }> {
+		const catalog = await this.agentFamilyCatalogEntries();
 		try {
-			return this.getBoundSessionState(target);
+			return { targetState: this.getBoundSessionState(target), catalog };
 		} catch (error) {
 			if (error instanceof BoundSessionUnavailableError) {
 				const targetState = this.getSessionState(target);
-				this.assertAgentFamilyReachable(currentState, targetState);
-				return this.getOrHydrateBoundSessionState(target);
+				this.assertAgentFamilyReachable(currentState, targetState, catalog);
+				return { targetState: await this.getOrHydrateBoundSessionState(target), catalog };
 			}
 			if (error instanceof AmbiguousActiveSessionError) {
-				const targetState = this.resolveAgentFamilySessionName(currentState, target, error);
-				return this.getOrHydrateBoundSessionState(targetState.activeSessionId);
+				const targetState = this.resolveAgentFamilySessionName(currentState, target, error, catalog);
+				return { targetState: await this.getOrHydrateBoundSessionState(targetState.activeSessionId), catalog };
 			}
 		}
 		const passive = await this.findPassiveRlmSubagent(target);
-		if (!passive) return this.getOrHydrateBoundSessionState(target);
-		assertAgentFamilyReach(this.agentFamilyEntry(currentState), this.passiveAgentFamilyEntry(passive));
-		return this.hydratePassiveRlmSubagent(passive);
+		if (!passive) return { targetState: await this.getOrHydrateBoundSessionState(target), catalog };
+		const passiveEntry = this.authoritativeAgentFamilyEntryForSessionId(passive.info.id, catalog);
+		assertAgentFamilyReach(this.authoritativeAgentFamilyEntry(currentState, catalog), passiveEntry, catalog);
+		return { targetState: await this.hydratePassiveRlmSubagent(passive), catalog };
 	}
 
 	private resolveAgentFamilySessionName(
 		currentState: ActiveSessionState,
 		target: string,
 		ambiguity: AmbiguousActiveSessionError,
+		catalog: readonly AgentFamilyCatalogEntry[],
 	): ActiveSessionState {
 		const reachableMatches = new Map(
 			[...this.sessions.values()]
@@ -5311,7 +5990,7 @@ export class AgentDaemon {
 					return (
 						(session.sessionId === target || session.sessionName === target) &&
 						(state.activeSessionId === currentState.activeSessionId ||
-							this.isAgentFamilyReachable(currentState, state))
+							this.isAgentFamilyReachable(currentState, state, catalog))
 					);
 				})
 				.map((state) => [state.activeSessionId, state]),
@@ -5321,9 +6000,36 @@ export class AgentDaemon {
 		return matches[0]!;
 	}
 
-	private isAgentFamilyReachable(currentState: ActiveSessionState, targetState: ActiveSessionState): boolean {
+	private authoritativeAgentFamilyEntry(
+		state: ActiveSessionState,
+		catalog: readonly AgentFamilyCatalogEntry[],
+	): AgentFamilyCatalogEntry {
+		return this.authoritativeAgentFamilyEntryForSessionId(state.runtime.session.sessionId, catalog);
+	}
+
+	private authoritativeAgentFamilyEntryForSessionId(
+		sessionId: string,
+		catalog: readonly AgentFamilyCatalogEntry[],
+	): AgentFamilyCatalogEntry {
+		const entries = catalog.filter((candidate) => candidate.id === sessionId);
+		if (entries.length !== 1) throw new Error(AGENT_FAMILY_REACH_ERROR);
+		return entries[0]!;
+	}
+
+	private isAgentFamilyReachable(
+		currentState: ActiveSessionState,
+		targetState: ActiveSessionState,
+		catalog: readonly AgentFamilyCatalogEntry[] = [
+			this.agentFamilyEntry(currentState),
+			this.agentFamilyEntry(targetState),
+		],
+	): boolean {
 		try {
-			assertAgentFamilyReach(this.agentFamilyEntry(currentState), this.agentFamilyEntry(targetState));
+			assertAgentFamilyReach(
+				this.authoritativeAgentFamilyEntry(currentState, catalog),
+				this.authoritativeAgentFamilyEntry(targetState, catalog),
+				catalog,
+			);
 			return true;
 		} catch (error) {
 			if (error instanceof Error && error.message === AGENT_FAMILY_REACH_ERROR) return false;
@@ -5331,17 +6037,49 @@ export class AgentDaemon {
 		}
 	}
 
-	private assertAgentFamilyReachable(currentState: ActiveSessionState, targetState: ActiveSessionState): void {
+	private assertAgentFamilyReachable(
+		currentState: ActiveSessionState,
+		targetState: ActiveSessionState,
+		catalog: readonly AgentFamilyCatalogEntry[] = [
+			this.agentFamilyEntry(currentState),
+			this.agentFamilyEntry(targetState),
+		],
+	): void {
 		if (currentState.activeSessionId === targetState.activeSessionId) return;
-		assertAgentFamilyReach(this.agentFamilyEntry(currentState), this.agentFamilyEntry(targetState));
+		assertAgentFamilyReach(
+			this.authoritativeAgentFamilyEntry(currentState, catalog),
+			this.authoritativeAgentFamilyEntry(targetState, catalog),
+			catalog,
+		);
 	}
 
 	private agentMessageRelationship(
 		fromState: ActiveSessionState | undefined,
 		targetState: ActiveSessionState,
+		catalog: readonly AgentFamilyCatalogEntry[] = [
+			this.agentFamilyEntry(targetState),
+			...(fromState ? [this.agentFamilyEntry(fromState)] : []),
+		],
 	): AgentFamilyRelationship | undefined {
 		if (!fromState) return undefined;
-		return agentFamilyRelationship(this.agentFamilyEntry(targetState), this.agentFamilyEntry(fromState));
+		return agentFamilyRelationship(
+			this.authoritativeAgentFamilyEntry(targetState, catalog),
+			this.authoritativeAgentFamilyEntry(fromState, catalog),
+			catalog,
+		);
+	}
+
+	private cliAgentMessageRelationship(
+		fromState: ActiveSessionState,
+		targetState: ActiveSessionState,
+		catalog: readonly AgentFamilyCatalogEntry[],
+	): AgentFamilyRelationship | undefined {
+		try {
+			return this.agentMessageRelationship(fromState, targetState, catalog);
+		} catch (error) {
+			if (error instanceof Error && error.message === AGENT_FAMILY_REACH_ERROR) return undefined;
+			throw error;
+		}
 	}
 
 	private async sendAgentSessionMessage(options: {
@@ -5358,27 +6096,48 @@ export class AgentDaemon {
 		}
 		const targetSelector = assertDirectAgentMessageTarget(options.targetSelector);
 		const message = normalizeAgentSessionMessage(options.message, DEFAULT_AGENT_MESSAGE_MAX_CHARS);
+		// Agent-origin authorization uses one immutable persisted topology through
+		// selector resolution, wake, and delivery. CLI-origin topology is advisory
+		// label metadata and must not make an otherwise valid delivery unavailable.
+		let catalog: readonly AgentFamilyCatalogEntry[] | undefined;
+		if (options.fromState) {
+			try {
+				catalog = await this.agentFamilyCatalogEntries();
+			} catch (error) {
+				if (options.origin === "agent") throw error;
+				this.log(
+					`Agent family catalog unavailable for CLI message relationship: ${error instanceof Error ? error.message : String(error)}`,
+				);
+			}
+		}
 		let targetState: ActiveSessionState;
 		try {
 			targetState = this.getBoundSessionState(targetSelector);
 		} catch (error) {
 			if (error instanceof BoundSessionUnavailableError) {
+				const unavailableTarget = this.getSessionState(targetSelector);
+				if (this.closingSessions.has(unavailableTarget.activeSessionId)) throw error;
 				if (options.origin === "agent" && options.fromState) {
-					this.assertAgentFamilyReachable(options.fromState, this.getSessionState(targetSelector));
+					this.assertAgentFamilyReachable(options.fromState, unavailableTarget, catalog!);
 				}
 				targetState = await this.getOrHydrateBoundSessionState(targetSelector);
 			} else {
 				if (error instanceof AmbiguousActiveSessionError) {
 					if (options.origin !== "agent" || !options.fromState) throw error;
-					const resolved = this.resolveAgentFamilySessionName(options.fromState, targetSelector, error);
+					const resolved = this.resolveAgentFamilySessionName(options.fromState, targetSelector, error, catalog!);
 					targetState = await this.getOrHydrateBoundSessionState(resolved.activeSessionId);
 				} else {
 					const passiveSubagent = await this.findPassiveRlmSubagent(targetSelector);
 					if (passiveSubagent) {
 						if (options.origin === "agent" && options.fromState) {
+							const passiveEntry = this.authoritativeAgentFamilyEntryForSessionId(
+								passiveSubagent.info.id,
+								catalog!,
+							);
 							assertAgentFamilyReach(
-								this.agentFamilyEntry(options.fromState),
-								this.passiveAgentFamilyEntry(passiveSubagent),
+								this.authoritativeAgentFamilyEntry(options.fromState, catalog!),
+								passiveEntry,
+								catalog!,
 							);
 						}
 						targetState = await this.hydratePassiveRlmSubagent(passiveSubagent);
@@ -5401,11 +6160,14 @@ export class AgentDaemon {
 				}
 			}
 		}
+		if (this.closingSessions.has(targetState.activeSessionId)) {
+			throw new Error(`Active session ${targetState.activeSessionId} is closing`);
+		}
 		if (options.fromState?.activeSessionId === targetState.activeSessionId) {
 			throw new Error("Agent messaging cannot target the sending session");
 		}
 		if (options.origin === "agent" && options.fromState) {
-			this.assertAgentFamilyReachable(options.fromState, targetState);
+			this.assertAgentFamilyReachable(options.fromState, targetState, catalog!);
 		}
 		const releaseQueueSlot = this.reserveAgentMessageQueueSlot(targetState);
 		const senderKey =
@@ -5423,7 +6185,12 @@ export class AgentDaemon {
 			from:
 				options.sender ??
 				this.createAgentSessionMessageSender(options.fromState, options.clientId ?? options.origin),
-			fromRelationship: this.agentMessageRelationship(options.fromState, targetState),
+			fromRelationship:
+				options.origin === "cli" && options.fromState
+					? catalog
+						? this.cliAgentMessageRelationship(options.fromState, targetState, catalog)
+						: undefined
+					: this.agentMessageRelationship(options.fromState, targetState, catalog),
 			target: this.createAgentSessionMessageEndpoint(targetState),
 		};
 		try {
@@ -5919,6 +6686,7 @@ export class AgentDaemon {
 		cascadeChildren = true,
 		descendantCollector?: Set<ActiveSessionState>,
 	): Promise<void> {
+		state.runtime.session.beginClosing();
 		this.abortWaitingPromptAdmissionsForSession(state.activeSessionId);
 		for (const client of state.clients) {
 			this.abortSideQuestionsFor(client, state.activeSessionId);
@@ -6035,37 +6803,63 @@ export class AgentDaemon {
 		if (!this.sessions.has(state.activeSessionId)) {
 			return;
 		}
+		// Claim before any close work can yield. A direct disposer that won this
+		// race retains ordinary release ownership; this close must not fabricate it.
+		const daemonOwnsSessionLeaseRelease = state.runtime.claimSessionLeaseReleaseForDaemon?.() ?? false;
+		let closeError: unknown;
+		const captureCloseError = (error: unknown): void => {
+			closeError ??= error;
+		};
+		const retainsForTombstonedRetry = this.failedTombstonedRlmCloses.get(state.activeSessionId)?.state === state;
 		if (reason === "killed") {
-			this.cancelScheduledJobsForSession(state);
+			try {
+				this.cancelScheduledJobsForSession(state);
+			} catch (error) {
+				captureCloseError(error);
+			}
 		} else if (reason !== "shutdown" && reason !== "update") {
-			this.cancelSubagentRlmHeartbeats(state);
+			try {
+				this.cancelSubagentRlmHeartbeats(state);
+			} catch (error) {
+				captureCloseError(error);
+			}
 		}
+		// A tombstoned close that failed before teardown is retried intact.
+		if (closeError && retainsForTombstonedRetry) throw closeError;
 		// Abort in-flight status work before any await/dispose so it can't write
 		// agent_status to a session being torn down.
 		this.summarizer.forget(state.activeSessionId);
-		const cascadeError = cascadeChildren
-			? await this.closeChildSessions(state, reason, waitForAbort, descendants)
-			: undefined;
+		if (cascadeChildren) {
+			const cascadeError = await this.closeChildSessions(state, reason, waitForAbort, descendants);
+			if (cascadeError) captureCloseError(cascadeError);
+		}
 		// Empty draft (no messages, config, or jobs): discard rather than persist an
 		// empty session file. Mirrors the detach-time discard so a config-bearing
 		// draft closed via kill/completed is never wiped.
 		const keepsResumeEntry = this.closeKeepsResumeEntry(reason);
 		const isEmptyDraftSession = !keepsResumeEntry && this.isEmptyDraftContent(state);
-		let persistError: unknown;
 		// Clean shutdown leaves the session un-archived so it stays in the resume list.
 		if (!keepsResumeEntry && !isEmptyDraftSession) {
 			try {
 				this.archiveSession(state);
 			} catch (error) {
-				persistError = error;
+				captureCloseError(error);
 			}
 		}
 		cancelPendingExtensionUiRequests(state);
 		if (reason === "killed" || reason === "shutdown" || reason === "replaced" || reason === "update") {
-			await this.abortBashForClose(state);
+			try {
+				await this.abortBashForClose(state);
+			} catch (error) {
+				captureCloseError(error);
+			}
 		}
 		if (reason === "update") {
-			state.runtime.session.abortForUpdateRestart();
+			try {
+				state.runtime.session.abortForUpdateRestart();
+			} catch (error) {
+				captureCloseError(error);
+			}
 		}
 		if (reason === "killed") {
 			const abort = state.runtime.session.abort().catch(() => undefined);
@@ -6077,11 +6871,10 @@ export class AgentDaemon {
 		}
 		this.recordWorkerRecoveryState(state, `closed:${reason}`, false);
 		state.unsubscribe?.();
-		let disposeError: unknown;
 		try {
 			await state.runtime.dispose();
 		} catch (error) {
-			disposeError = error;
+			captureCloseError(error);
 		}
 		for (const client of state.clients) {
 			abortClientSnapshotStreaming(client, state.activeSessionId);
@@ -6092,6 +6885,11 @@ export class AgentDaemon {
 			removeDaemonClientSessionCapabilities(client, state.activeSessionId);
 		}
 		state.clients.clear();
+		if (closeError && retainsForTombstonedRetry) {
+			throw closeError;
+		}
+		// Failed non-tombstoned closes are irrevocable: never leave a disposed,
+		// targetable resident behind merely because persistence or cleanup failed.
 		this.sessions.delete(state.activeSessionId);
 		if (isEmptyDraftSession) {
 			const sessionFile = state.runtime.session.sessionFile;
@@ -6099,15 +6897,8 @@ export class AgentDaemon {
 				await deleteSessionFile(sessionFile).catch(() => undefined);
 			}
 		}
-		if (disposeError) {
-			throw disposeError;
-		}
-		if (persistError && !keepsResumeEntry && reason !== "completed") {
-			throw persistError;
-		}
-		if (cascadeError && !keepsResumeEntry && reason !== "completed") {
-			throw cascadeError;
-		}
+		if (daemonOwnsSessionLeaseRelease) state.runtime.releaseSessionLease();
+		if (closeError) throw closeError;
 	}
 
 	private async closeChildSessions(
@@ -6227,7 +7018,7 @@ export class AgentDaemon {
 			type: "attach",
 			activeSessionId: state.activeSessionId,
 		});
-		if (this.sessions.get(state.activeSessionId) !== state) {
+		if (this.sessions.get(state.activeSessionId) !== state || !this.isPublicRlmState(state)) {
 			finishClientSnapshotStreaming(client, state.activeSessionId);
 			if (!client.snapshotStreaming && client.catchupActiveSessionIds?.size) {
 				void this.catchUpBackpressuredClient(client).catch((catchupError) =>
@@ -6604,6 +7395,7 @@ export class AgentDaemon {
 			process.exit(exitCode);
 		}
 		this.shuttingDown = true;
+		this.clearTombstonedCloseRetries();
 		if (this.supervisorMonitorTimer) {
 			clearTimeout(this.supervisorMonitorTimer);
 			this.supervisorMonitorTimer = undefined;
